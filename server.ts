@@ -14,7 +14,6 @@ import {
 import {
   mountSharedApiRoutes,
   runAnalyzeMediaWithGemini,
-  sanitizeString,
 } from './server/geminiRoutes.ts';
 import {
   deleteMediaSession,

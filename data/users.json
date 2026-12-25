@@ -1,0 +1,12 @@
+[
+  {
+    "uid": "usr_d7633a55f37b4e97acd4",
+    "username": "creator_test",
+    "displayName": "creator_test",
+    "passwordSalt": "9081c8c6954872014dbd115619590012",
+    "passwordHash": "fccdd20be31d61170bd3931eaa387cd3a0c69c3f2408d5d915ebec0ddbd1bc2c036bdb99d4fd53a939e9a140372df9bd3b60658f6d0ee8fda33639acff6df826",
+    "bookmarks": [],
+    "createdAt": 1798181564657,
+    "updatedAt": 1798181564657
+  }
+]
