@@ -1,0 +1,6 @@
+{
+  "name": "VoxSync Studio",
+  "description": "AI video dubbing and live voice-translation studio with speaker diarization, role-aware voices (Male, Female, Child, Animal), progressive chunked processing, and ducked audio mixing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

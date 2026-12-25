@@ -1,0 +1,221 @@
+{
+  "entities": {
+    "Video": {
+      "title": "Video",
+      "description": "Metadata for an uploaded video, Movie, Korean Drama, or 9:16 Short saved to Firebase with speaker diarization, dubbing target language, and real-time SFX preset.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the uploader.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerName": {
+          "type": "string",
+          "description": "Display name of the uploader.",
+          "maxLength": 80
+        },
+        "title": {
+          "type": "string",
+          "description": "Title of the movie, K-drama, short, or uploaded clip.",
+          "maxLength": 120,
+          "minLength": 1
+        },
+        "description": {
+          "type": "string",
+          "description": "Short synopsis or caption shown in catalog and 9:16 reel overlay.",
+          "maxLength": 500
+        },
+        "category": {
+          "type": "string",
+          "description": "Catalog section for this video.",
+          "enum": ["movie", "kdrama", "short", "upload"]
+        },
+        "visibility": {
+          "type": "string",
+          "description": "Whether anyone can view this video or only the owner.",
+          "enum": ["public", "private"]
+        },
+        "aspectRatio": {
+          "type": "string",
+          "description": "Preferred player aspect ratio.",
+          "enum": ["16:9", "9:16"]
+        },
+        "sourceLanguage": {
+          "type": "string",
+          "description": "Detected or declared original audio language.",
+          "maxLength": 48
+        },
+        "targetLanguage": {
+          "type": "string",
+          "description": "Active dubbed target language name.",
+          "maxLength": 48
+        },
+        "sfxPreset": {
+          "type": "string",
+          "description": "Default real-time background sound effect preset.",
+          "maxLength": 40
+        },
+        "posterUrl": {
+          "type": "string",
+          "description": "Thumbnail or poster image URL (never a base64 blob).",
+          "maxLength": 500
+        },
+        "storagePath": {
+          "type": "string",
+          "description": "Firebase Storage path when binary video file is stored in bucket.",
+          "maxLength": 400
+        },
+        "videoUrl": {
+          "type": "string",
+          "description": "HTTPS download URL from Firebase Storage.",
+          "maxLength": 600
+        },
+        "durationSec": {
+          "type": "number",
+          "description": "Video duration in seconds."
+        },
+        "fileName": {
+          "type": "string",
+          "description": "Original uploaded filename.",
+          "maxLength": 160
+        },
+        "fileSizeBytes": {
+          "type": "number",
+          "description": "Original uploaded file size in bytes."
+        },
+        "tags": {
+          "type": "string",
+          "description": "Comma-separated search keywords for genre and mood.",
+          "maxLength": 160
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-updated timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "ownerName",
+        "title",
+        "category",
+        "visibility",
+        "aspectRatio",
+        "sourceLanguage",
+        "targetLanguage",
+        "durationSec",
+        "fileName",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "VideoLike": {
+      "title": "VideoLike",
+      "description": "A user's like record on a video or 9:16 reel.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "UID of the user who liked the video.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "videoId": {
+          "type": "string",
+          "description": "ID of the liked video document.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["userId", "videoId", "createdAt"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user preferences for dubbing language and display name.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "preferredLanguage": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "displayName", "preferredLanguage", "createdAt", "updatedAt"]
+    },
+    "Bookmark": {
+      "title": "Bookmark",
+      "description": "Saved watchlist item in a user's My List.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "videoId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "category": {
+          "type": "string",
+          "enum": ["movie", "kdrama", "short", "upload"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["userId", "videoId", "title", "category", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/videos/{videoId}": {
+      "schema": { "$ref": "#/entities/Video" },
+      "description": "Publicly browseable Movies, Korean Dramas, 9:16 Shorts, and user-uploaded dubbed videos."
+    },
+    "/videos/{videoId}/likes/{userId}": {
+      "schema": { "$ref": "#/entities/VideoLike" },
+      "description": "Per-user like state for a video or vertical reel."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Owner-only user settings and default dubbing language."
+    },
+    "/users/{userId}/bookmarks/{videoId}": {
+      "schema": { "$ref": "#/entities/Bookmark" },
+      "description": "Owner-only saved watchlist items."
+    }
+  }
+}
