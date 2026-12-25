@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Loader2 } from 'lucide-react';
 import { fetchProtectedSession } from '../services/libraryClient';
+import { resolveApiUrl } from '../utils/apiConfig';
 import type { ProtectedPlaybackSession } from '../utils/libraryFormat';
 import { computePrefetchWindow, resolveFrameIndex } from '../utils/protectedEngine';
 
@@ -486,7 +487,7 @@ export function ProtectedVideoCanvas({
       {/* Poster backdrop while protected stream initializes */}
       {posterUrl && (!session || (useMse ? !mseReady : !firstFrameReady)) && (
         <img
-          src={posterUrl}
+          src={resolveApiUrl(posterUrl)}
           alt=""
           draggable={false}
           aria-hidden="true"

@@ -5,7 +5,7 @@ import {
   getDoc,
   getDocs,
   limit,
-  orderBy,
+  onSnapshot,
   query,
   serverTimestamp,
   setDoc,
@@ -82,46 +82,59 @@ function sanitizeId(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 96) || `vid-${Date.now()}`;
 }
 
+function sortRecordsByCreatedDesc(rows: SavedVideoRecord[]): SavedVideoRecord[] {
+  return [...rows].sort((a, b) => {
+    const am = a.createdAt?.toMillis?.() ?? 0;
+    const bm = b.createdAt?.toMillis?.() ?? 0;
+    return bm - am;
+  });
+}
+
 export async function listPublicVideos(): Promise<SavedVideoRecord[]> {
   const path = 'videos';
   try {
-    const q = query(
-      collection(db, path),
-      where('visibility', '==', 'public'),
-      orderBy('createdAt', 'desc'),
-      limit(30)
-    );
-    const snap = await getDocs(q);
-    return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<SavedVideoRecord, 'id'>) }));
-  } catch (err) {
-    try {
-      const qFallback = query(
-        collection(db, path),
-        where('visibility', '==', 'public'),
-        limit(30)
-      );
-      const snap = await getDocs(qFallback);
-      return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<SavedVideoRecord, 'id'>) }));
-    } catch {
-      handleFirestoreError(err, OperationType.LIST, path);
-    }
-  }
-}
-
-export async function listMyVideos(uid: string): Promise<SavedVideoRecord[]> {
-  const path = 'videos';
-  try {
-    const q = query(collection(db, path), where('ownerId', '==', uid), limit(30));
+    const q = query(collection(db, path), where('visibility', '==', 'public'), limit(40));
     const snap = await getDocs(q);
     const rows = snap.docs.map((d) => ({
       id: d.id,
       ...(d.data() as Omit<SavedVideoRecord, 'id'>),
     }));
-    return rows.sort((a, b) => {
-      const am = a.createdAt?.toMillis?.() ?? 0;
-      const bm = b.createdAt?.toMillis?.() ?? 0;
-      return bm - am;
-    });
+    return sortRecordsByCreatedDesc(rows);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
+export function subscribePublicVideos(
+  onUpdate: (videos: SavedVideoRecord[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  const q = query(collection(db, 'videos'), where('visibility', '==', 'public'), limit(40));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const rows = snap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<SavedVideoRecord, 'id'>),
+      }));
+      onUpdate(sortRecordsByCreatedDesc(rows));
+    },
+    (err) => {
+      onError?.(err);
+    }
+  );
+}
+
+export async function listMyVideos(uid: string): Promise<SavedVideoRecord[]> {
+  const path = 'videos';
+  try {
+    const q = query(collection(db, path), where('ownerId', '==', uid), limit(40));
+    const snap = await getDocs(q);
+    const rows = snap.docs.map((d) => ({
+      id: d.id,
+      ...(d.data() as Omit<SavedVideoRecord, 'id'>),
+    }));
+    return sortRecordsByCreatedDesc(rows);
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, path);
   }
@@ -129,6 +142,8 @@ export async function listMyVideos(uid: string): Promise<SavedVideoRecord[]> {
 
 export interface SaveVideoInput {
   file?: File;
+  videoId?: string;
+  ownerDisplayName?: string;
   title: string;
   description: string;
   category: 'movie' | 'kdrama' | 'short' | 'upload';
@@ -149,7 +164,9 @@ export async function saveVideoToFirebase(
   user: User,
   input: SaveVideoInput
 ): Promise<{ record: SavedVideoRecord; storageUploaded: boolean; storageNote?: string }> {
-  const videoId = sanitizeId(`vid-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`);
+  const videoId = sanitizeId(
+    input.videoId || `vid-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
+  );
   const docPath = `videos/${videoId}`;
 
   let storagePath = '';
@@ -167,28 +184,39 @@ export async function saveVideoToFirebase(
         const task = uploadBytesResumable(storageRef, input.file!, {
           contentType: input.file!.type || 'video/mp4',
         });
-        const timeoutId = window.setTimeout(() => {
-          try {
-            task.cancel();
-          } catch {
-            // ignore
-          }
-          reject(new Error('Storage upload timed out'));
-        }, 12000);
+
+        let lastTransferred = -1;
+        let stallTimer = 0;
+        const resetStallTimer = () => {
+          if (stallTimer) window.clearTimeout(stallTimer);
+          stallTimer = window.setTimeout(() => {
+            try {
+              task.cancel();
+            } catch {
+              // ignore
+            }
+            reject(new Error('Firebase Storage upload stalled for 45 seconds.'));
+          }, 45_000);
+        };
+        resetStallTimer();
 
         task.on(
           'state_changed',
           (snap) => {
+            if (snap.bytesTransferred > lastTransferred) {
+              lastTransferred = snap.bytesTransferred;
+              resetStallTimer();
+            }
             if (snap.totalBytes > 0) {
               input.onUploadProgress?.(Math.round((snap.bytesTransferred / snap.totalBytes) * 100));
             }
           },
           (err) => {
-            window.clearTimeout(timeoutId);
+            window.clearTimeout(stallTimer);
             reject(err);
           },
           async () => {
-            window.clearTimeout(timeoutId);
+            window.clearTimeout(stallTimer);
             try {
               videoUrl = await getDownloadURL(task.snapshot.ref);
               storageUploaded = true;
@@ -199,17 +227,25 @@ export async function saveVideoToFirebase(
           }
         );
       });
-    } catch {
+    } catch (storageErr) {
       storagePath = '';
       videoUrl = '';
       storageUploaded = false;
-      storageNote = 'Saved video details & dub settings to Firebase Firestore.';
+      storageNote =
+        storageErr instanceof Error
+          ? `Firebase Storage unavailable (${storageErr.message}); metadata synced to Firestore.`
+          : 'Saved video metadata & dub settings to Firebase Firestore.';
     }
   }
 
+  const resolvedOwnerName = (input.ownerDisplayName || user.displayName || 'Onshort Creator').slice(
+    0,
+    80
+  );
+
   const payload = {
     ownerId: user.uid,
-    ownerName: (user.displayName || 'Onshort Creator').slice(0, 80),
+    ownerName: resolvedOwnerName,
     title: input.title.trim().slice(0, 120) || 'Untitled Video',
     description: input.description.trim().slice(0, 500),
     category: input.category,
@@ -318,7 +354,7 @@ export async function toggleBookmarkVideo(
   const path = `users/${userId}/bookmarks/${videoId}`;
   try {
     if (shouldSave) {
-      await setDoc(doc(db, 'users', userId, 'bookmarks', videoId), {
+      await setDoc(doc(db, 'users', uidOrId(userId), 'bookmarks', videoId), {
         userId,
         videoId,
         title: title.slice(0, 120) || 'Untitled',
@@ -326,9 +362,13 @@ export async function toggleBookmarkVideo(
         createdAt: serverTimestamp(),
       });
     } else {
-      await deleteDoc(doc(db, 'users', userId, 'bookmarks', videoId));
+      await deleteDoc(doc(db, 'users', uidOrId(userId), 'bookmarks', videoId));
     }
   } catch (err) {
     handleFirestoreError(err, shouldSave ? OperationType.CREATE : OperationType.DELETE, path);
   }
+}
+
+function uidOrId(id: string): string {
+  return id;
 }

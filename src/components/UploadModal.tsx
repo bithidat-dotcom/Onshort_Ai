@@ -43,6 +43,7 @@ export function UploadModal({
   useEffect(() => {
     if (open) {
       setError(null);
+      setSubmitting(false);
       setTargetLanguage(defaultLanguage);
     }
   }, [open, defaultLanguage]);
@@ -127,9 +128,7 @@ export function UploadModal({
       role="dialog"
       aria-modal="true"
       aria-labelledby="upload-modal-title"
-      onClick={() => {
-        if (!submitting) onClose();
-      }}
+      onClick={onClose}
     >
       <form
         onSubmit={handleSubmit}
@@ -145,15 +144,16 @@ export function UploadModal({
             </h2>
             <p className="mt-0.5 flex items-center gap-1.5 text-xs text-white/60">
               <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-              AI auto-detects voices &amp; sound effects
+              {submitting
+                ? 'Saving safely — you can close or go Back anytime'
+                : 'AI auto-detects voices & keeps uploading in background'}
             </p>
           </div>
           <button
             type="button"
-            disabled={submitting}
             onClick={onClose}
-            aria-label="Close upload dialog"
-            className="flex h-9 w-9 items-center justify-center rounded-full border border-white/15 text-white hover:bg-white hover:text-black disabled:opacity-40"
+            aria-label={submitting ? 'Continue upload in background' : 'Close upload dialog'}
+            className="flex h-9 w-9 items-center justify-center rounded-full border border-white/15 text-white hover:bg-white hover:text-black"
           >
             <X className="h-4 w-4" aria-hidden="true" />
           </button>

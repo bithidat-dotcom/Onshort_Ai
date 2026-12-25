@@ -54,10 +54,10 @@ import {
 import {
   listMyBookmarks,
   listMyVideos,
-  listPublicVideos,
   logOut,
   saveVideoToFirebase,
   signInWithGoogle,
+  subscribePublicVideos,
   toggleBookmarkVideo,
   toggleLikeVideo,
   updateVideoTargetSettings,
@@ -65,6 +65,7 @@ import {
 } from './services/firebaseService';
 import {
   analyzeServerVideoChunk,
+  checkBackendHealth,
   deleteLibraryVideoById,
   fetchLibraryVideos,
   fetchSavedDub,
@@ -75,7 +76,8 @@ import {
   uploadVideoToLibrary,
   type LibraryUploadProgress,
 } from './services/libraryClient';
-import { subscribeRealtimeEvents } from './services/wsClient';
+import { isRealtimeWsConnected, subscribeRealtimeEvents } from './services/wsClient';
+import { resolveApiUrl } from './utils/apiConfig';
 import {
   assignDistinctCharacterVoices,
   autoFixDubTimeline,
@@ -108,6 +110,24 @@ import {
 } from './components/SystemVideoPlayer';
 import { shouldAutoUseUniversalEngine } from './utils/mediaCompat';
 import { UploadModal, type UploadSubmission } from './components/UploadModal';
+import { AuthModal } from './components/AuthModal';
+import {
+  clearStoredUser,
+  getStoredUser,
+  refreshStoredUserSession,
+  syncAccountBookmark,
+  type CustomUser,
+} from './utils/authManager';
+import {
+  enqueueUploadJob,
+  jobBlobToFile,
+  listResumableUploadJobs,
+  listUploadJobs,
+  removeUploadJob,
+  resetJobForRetry,
+  updateUploadJobStatus,
+} from './utils/backgroundUploadQueue';
+import { createUploadJobId, type UploadJobRecord } from './utils/uploadQueueLogic';
 import { SfxPanel } from './components/SfxPanel';
 import { SpeakerCastBar } from './components/SpeakerCastBar';
 import { TimelinePanel } from './components/TimelinePanel';
@@ -129,6 +149,19 @@ type WatchPanelTab = 'script' | 'voices' | 'sfx' | 'mix';
 export default function App() {
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
+  const [showAuthModal, setShowAuthModal] = useState(false);
+  const [customUser, setCustomUser] = useState<CustomUser | null>(getStoredUser());
+
+  const effectiveUser = useMemo(() => {
+    if (customUser) {
+      return {
+        uid: customUser.uid,
+        displayName: customUser.displayName,
+        email: `${customUser.username}@onshort.local`,
+      } as unknown as User;
+    }
+    return user;
+  }, [customUser, user]);
 
   const [route, setRoute] = useState<AppRoute>('home');
   const [homeFilter, setHomeFilter] = useState<HomeFilterTab>('all');
@@ -136,16 +169,34 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [reelsStartId, setReelsStartId] = useState<string | undefined>(undefined);
   const [showUploadModal, setShowUploadModal] = useState(false);
+  const uploadModalOpenRef = useRef(false);
+  useEffect(() => {
+    uploadModalOpenRef.current = showUploadModal;
+  }, [showUploadModal]);
+
+  const [vaultSupported, setVaultSupported] = useState(true);
+  const [pendingJobs, setPendingJobs] = useState<UploadJobRecord[]>([]);
   const [serverUploadProgress, setServerUploadProgress] = useState<LibraryUploadProgress | null>(
     null
   );
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
   const [serverVideos, setServerVideos] = useState<ServerVideoRecord[]>([]);
 
-  // Firebase lists
+  // Firebase lists & unified bookmarks
   const [publicUploads, setPublicUploads] = useState<SavedVideoRecord[]>([]);
   const [myUploads, setMyUploads] = useState<SavedVideoRecord[]>([]);
-  const [bookmarks, setBookmarks] = useState<Set<string>>(new Set());
+  const [bookmarks, setBookmarks] = useState<Set<string>>(() => {
+    try {
+      const raw = window.localStorage.getItem('onshort_local_bookmarks_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return new Set(parsed.filter((x) => typeof x === 'string'));
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return new Set();
+  });
   const [likedIds, setLikedIds] = useState<Set<string>>(() => {
     try {
       const raw = window.localStorage.getItem('onshort_liked_ids_v1');
@@ -324,16 +375,32 @@ export default function App() {
     currentTimeRef.current = currentTimeSec;
   }, [currentTimeSec]);
 
-  // Auth listener
+  const refreshPendingJobs = useCallback(async () => {
+    const jobs = await listUploadJobs();
+    setPendingJobs(
+      jobs.map(({ fileBlob: _blob, ...meta }) => meta)
+    );
+  }, []);
+
+  // Auth listener (Firebase Google Cloud Sync) + custom backend token session refresh
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (nextUser) => {
       setUser(nextUser);
       setAuthReady(true);
     });
+    void refreshStoredUserSession().then((refreshed) => {
+      if (refreshed) {
+        setCustomUser(refreshed);
+        if (Array.isArray(refreshed.bookmarks) && refreshed.bookmarks.length > 0) {
+          setBookmarks((prev) => new Set([...prev, ...refreshed.bookmarks!]));
+        }
+      }
+    });
+    void refreshPendingJobs();
     return unsub;
-  }, []);
+  }, [refreshPendingJobs]);
 
-  // Load persistent app-server saved videos on mount & sync live over /ws WebSocket
+  // Load persistent app-server saved videos on mount, sync live over /ws, and poll fallback when WS is unavailable
   useEffect(() => {
     const refreshLibrary = () => {
       fetchLibraryVideos()
@@ -341,12 +408,23 @@ export default function App() {
         .catch(() => undefined);
     };
     refreshLibrary();
+    void checkBackendHealth().then((health) => {
+      setVaultSupported(health.vaultSupported);
+    });
     const unsub = subscribeRealtimeEvents((ev) => {
       if (ev.type === 'library:updated' || ev.type === 'dub:ready') {
         refreshLibrary();
       }
     });
-    return unsub;
+    const pollTimer = window.setInterval(() => {
+      if (document.visibilityState === 'visible' && !isRealtimeWsConnected()) {
+        refreshLibrary();
+      }
+    }, 12_000);
+    return () => {
+      unsub();
+      window.clearInterval(pollTimer);
+    };
   }, []);
 
   // Auto-hide player controls after 2.4s while playing so ONLY video & captions stay visible
@@ -384,30 +462,37 @@ export default function App() {
     };
   }, [isPlaying, settingsMenuOpen, route]);
 
-  // Load public catalog uploads from Firebase (anyone can read public videos)
+  // Real-time public Firestore feed listener so any user sees published Firestore uploads live
   useEffect(() => {
     if (!authReady) return;
-    listPublicVideos()
-      .then((rows) => setPublicUploads(rows))
-      .catch(() => {
-        // Public catalog remains usable even if Firestore has no uploads yet
-      });
+    const unsub = subscribePublicVideos(
+      (rows) => setPublicUploads(rows),
+      () => {
+        // Keep REST vault active even if Firestore isn't reachable offline
+      }
+    );
+    return unsub;
   }, [authReady]);
 
-  // Load owner's private uploads + bookmarks once signed in
+  // Load Firebase owner's private uploads + bookmarks ONLY when verified Firebase Google user is signed in
+  // (Never query Firestore with customUser.uid usr_... which would violate request.auth security rules)
   useEffect(() => {
-    if (!authReady || !user) {
+    if (!user) {
       setMyUploads([]);
-      setBookmarks(new Set());
+      if (customUser?.bookmarks) {
+        setBookmarks((prev) => new Set([...prev, ...customUser.bookmarks!]));
+      }
       return;
     }
     listMyVideos(user.uid)
       .then((rows) => setMyUploads(rows))
       .catch(() => undefined);
     listMyBookmarks(user.uid)
-      .then((set) => setBookmarks(set))
+      .then((cloudSet) => {
+        setBookmarks((prev) => new Set([...prev, ...cloudSet]));
+      })
       .catch(() => undefined);
-  }, [authReady, user]);
+  }, [customUser, user]);
 
   // Initialize SFX engine
   useEffect(() => {
@@ -579,19 +664,18 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const handleSignIn = useCallback(async () => {
-    try {
-      const signed = await signInWithGoogle();
-      setUser(signed);
-      setSaveNotice(`Signed in as ${signed.displayName || 'Onshort viewer'}`);
-      setTimeout(() => setSaveNotice(null), 3500);
-    } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : 'Google sign-in could not complete.');
-    }
+  const handleSignIn = useCallback(() => {
+    setShowAuthModal(true);
   }, []);
 
   const handleSignOut = useCallback(async () => {
-    await logOut();
+    clearStoredUser();
+    setCustomUser(null);
+    try {
+      await logOut();
+    } catch {
+      // ignore
+    }
     setUser(null);
     setSaveNotice('Signed out');
     setTimeout(() => setSaveNotice(null), 2500);
@@ -599,25 +683,30 @@ export default function App() {
 
   const handleToggleBookmark = useCallback(
     async (item: UnifiedVideoCard) => {
+      const willSave = !bookmarks.has(item.id);
       setBookmarks((prev) => {
         const next = new Set(prev);
-        if (next.has(item.id)) next.delete(item.id);
-        else next.add(item.id);
+        if (willSave) next.add(item.id);
+        else next.delete(item.id);
+        try {
+          window.localStorage.setItem('onshort_local_bookmarks_v1', JSON.stringify(Array.from(next)));
+        } catch {
+          // ignore storage errors
+        }
         return next;
       });
-      if (!user) {
-        setSaveNotice('Saved locally — sign in with Google to sync My List to Firebase.');
-        setTimeout(() => setSaveNotice(null), 3500);
-        return;
+      if (customUser) {
+        void syncAccountBookmark(item.id, willSave);
       }
-      const willSave = !bookmarks.has(item.id);
-      try {
-        await toggleBookmarkVideo(user.uid, item.id, item.title, item.category, willSave);
-      } catch (err) {
-        setErrorBanner(err instanceof Error ? err.message : 'Could not update My List.');
+      if (user) {
+        try {
+          await toggleBookmarkVideo(user.uid, item.id, item.title, item.category, willSave);
+        } catch (err) {
+          setErrorBanner(err instanceof Error ? err.message : 'Could not update My List.');
+        }
       }
     },
-    [bookmarks, user]
+    [bookmarks, customUser, user]
   );
 
   const handleToggleLike = useCallback(
@@ -675,7 +764,7 @@ export default function App() {
       if (!text) return seg;
 
       const voice = speaker.customVoice || VOICE_PRESETS[speaker.activeProfile].geminiVoice;
-      const resp = await fetch('/api/dub/synthesize-segment', {
+      const resp = await fetch(resolveApiUrl('/api/dub/synthesize-segment'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1044,7 +1133,7 @@ export default function App() {
             originalText: s.originalText,
           }));
 
-        const trResp = await fetch('/api/dub/translate-segments', {
+        const trResp = await fetch(resolveApiUrl('/api/dub/translate-segments'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ targetLanguage: targetLang.name, segments: items }),
@@ -1158,24 +1247,30 @@ export default function App() {
       setTimeout(() => done(20), 4000);
     });
 
-  // Upload video -> save permanently to app server with live XHR progress -> run automatic multi-character AI Auto-Dub + Auto-SFX
+  // Upload video -> persist natively in IndexedDB first -> upload to Onshort Vault / Firebase Storage -> auto-dub
   const handleUploadSubmit = useCallback(
     async (
       submission: UploadSubmission,
       preImported?: ImportedMediaResult | null,
       onUploadSaved?: () => void,
-      existingServerVideo?: ServerVideoRecord | null
+      existingServerVideo?: ServerVideoRecord | null,
+      options?: { existingJobId?: string; backgroundOnly?: boolean }
     ) => {
-      stopAllAudioSources();
-      const runId = ++runIdRef.current;
-      setErrorBanner(null);
-      setSaveNotice(null);
-      setIsPlaying(false);
-      setCurrentTimeSec(0);
-      dubBuffersRef.current.clear();
+      const backgroundOnly = Boolean(options?.backgroundOnly);
+      let stayedInForeground = !backgroundOnly;
+      const runId = backgroundOnly ? runIdRef.current : ++runIdRef.current;
 
-      if (videoObjectUrlRef.current && videoObjectUrlRef.current.startsWith('blob:')) {
-        URL.revokeObjectURL(videoObjectUrlRef.current);
+      if (!backgroundOnly) {
+        stopAllAudioSources();
+        setErrorBanner(null);
+        setSaveNotice(null);
+        setIsPlaying(false);
+        setCurrentTimeSec(0);
+        dubBuffersRef.current.clear();
+
+        if (videoObjectUrlRef.current && videoObjectUrlRef.current.startsWith('blob:')) {
+          URL.revokeObjectURL(videoObjectUrlRef.current);
+        }
       }
 
       const objectUrl = existingServerVideo
@@ -1183,61 +1278,217 @@ export default function App() {
         : preImported
         ? preImported.streamUrl
         : URL.createObjectURL(submission.file);
-      activeFirebaseRef.current = null;
-      setActiveFirebaseId(null);
-      setActiveLocalFile(existingServerVideo ? null : submission.file);
-      setUniversalSession(preImported || null);
-      setSfxPreviewActive(false);
-      originalBufferRef.current = null;
-      setVideoObjectUrl(objectUrl);
-      setActiveTitle(submission.title);
-      setActiveCategory(existingServerVideo?.category || 'upload');
-      setAspectMode(submission.detectedAspect);
-      setSelectedLanguage(submission.targetLanguage);
-      setSfxPreset('none');
-      setActivePosterUrl(existingServerVideo?.posterUrl || '');
 
-      // 1. Save video into the Onshort Protected Frame-by-Frame & Separate-Audio Vault!
-      getAudioContext();
+      if (!backgroundOnly) {
+        activeFirebaseRef.current = null;
+        setActiveFirebaseId(null);
+        setActiveLocalFile(existingServerVideo ? null : submission.file);
+        setUniversalSession(preImported || null);
+        setSfxPreviewActive(false);
+        originalBufferRef.current = null;
+        setVideoObjectUrl(objectUrl);
+        setActiveTitle(submission.title);
+        setActiveCategory(existingServerVideo?.category || 'upload');
+        setAspectMode(submission.detectedAspect);
+        setSelectedLanguage(submission.targetLanguage);
+        setSfxPreset('none');
+        setActivePosterUrl(existingServerVideo?.posterUrl || '');
+        getAudioContext();
+      }
+
       let savedServerVideo: ServerVideoRecord | null = existingServerVideo || null;
+      let savedFirebaseRecord: SavedVideoRecord | null = null;
+      const ownerLabel = effectiveUser?.displayName || 'Onshort User';
+      const jobId = options?.existingJobId || createUploadJobId();
+
       if (!existingServerVideo) {
-        try {
-          savedServerVideo = await uploadVideoToLibrary(
-            submission.file,
-            {
-              title: submission.title,
-              description: '',
-              category: submission.detectedAspect === '9:16' ? 'short' : 'upload',
-              visibility: 'public',
-              aspectRatio: submission.detectedAspect,
-              targetLanguage: submission.targetLanguage.name,
-              sfxPreset: 'none',
-              tags: '',
-              ownerName: user?.displayName || 'Onshort User',
-            },
-            (prog) => setServerUploadProgress(prog)
-          );
-          setServerVideos((prev) => [
-            savedServerVideo!,
-            ...prev.filter((v) => v.id !== savedServerVideo!.id),
-          ]);
-          if (savedServerVideo.posterUrl) {
-            setActivePosterUrl(savedServerVideo.posterUrl);
+        await enqueueUploadJob({
+          id: jobId,
+          title: submission.title,
+          category: submission.detectedAspect === '9:16' ? 'short' : 'upload',
+          visibility: 'public',
+          aspectRatio: submission.detectedAspect,
+          targetLanguageCode: submission.targetLanguage.code,
+          targetLanguageName: submission.targetLanguage.name,
+          sfxPreset: 'none',
+          ownerName: ownerLabel,
+          fileName: submission.file.name,
+          fileType: submission.file.type || 'video/mp4',
+          fileSizeBytes: submission.file.size,
+          status: 'uploading',
+          progressPercent: 0,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          fileBlob: submission.file,
+        });
+        void refreshPendingJobs();
+
+        let lastSyncedPct = -1;
+        const trackProgress = (prog: LibraryUploadProgress) => {
+          setServerUploadProgress(prog);
+          if (prog.percent >= 100 || prog.percent - lastSyncedPct >= 8) {
+            lastSyncedPct = prog.percent;
+            void updateUploadJobStatus(jobId, {
+              status: 'uploading',
+              progressPercent: prog.percent,
+            });
           }
-          // Never expose a direct downloadable video URL for vaulted uploads
-          setVideoObjectUrl(null);
-          setSaveNotice('Video uploaded & published to Onshort.');
-          window.setTimeout(() => setSaveNotice(null), 3500);
-        } catch (uploadErr) {
+        };
+
+        try {
+          try {
+            savedServerVideo = await uploadVideoToLibrary(
+              submission.file,
+              {
+                title: submission.title,
+                description: '',
+                category: submission.detectedAspect === '9:16' ? 'short' : 'upload',
+                visibility: 'public',
+                aspectRatio: submission.detectedAspect,
+                targetLanguage: submission.targetLanguage.name,
+                sfxPreset: 'none',
+                tags: '',
+                ownerName: ownerLabel,
+              },
+              trackProgress
+            );
+            setVaultSupported(true);
+            await removeUploadJob(jobId);
+            void refreshPendingJobs();
+
+            setServerVideos((prev) => [
+              savedServerVideo!,
+              ...prev.filter((v) => v.id !== savedServerVideo!.id),
+            ]);
+            if (!backgroundOnly) {
+              if (savedServerVideo.posterUrl) {
+                setActivePosterUrl(savedServerVideo.posterUrl);
+              }
+              setVideoObjectUrl(null);
+            }
+            if (user) {
+              void saveVideoToFirebase(user, {
+                videoId: savedServerVideo.id,
+                ownerDisplayName: ownerLabel,
+                title: submission.title,
+                description: '',
+                category: submission.detectedAspect === '9:16' ? 'short' : 'upload',
+                visibility: 'public',
+                aspectRatio: submission.detectedAspect,
+                sourceLanguage: 'Auto-detected',
+                targetLanguage: submission.targetLanguage.name,
+                sfxPreset: 'none',
+                posterUrl: savedServerVideo.posterUrl || '',
+                durationSec: savedServerVideo.durationSec || 20,
+                fileName: submission.file.name,
+                fileSizeBytes: submission.file.size,
+                tags: '',
+              })
+                .then((saved) => {
+                  if (!backgroundOnly) setActiveFirebaseId(saved.record.id);
+                  setMyUploads((prev) => [saved.record, ...prev]);
+                })
+                .catch(() => undefined);
+            }
+            setSaveNotice(`"${submission.title}" uploaded & published for all users.`);
+            window.setTimeout(() => setSaveNotice(null), 4000);
+          } catch (uploadErr) {
+            const errCode = (uploadErr as Error & { code?: string })?.code;
+            if (errCode === 'VAULT_UNAVAILABLE' || errCode === 'NETWORK_ERROR') {
+              if (errCode === 'VAULT_UNAVAILABLE') setVaultSupported(false);
+
+              if (user) {
+                const cloudRes = await saveVideoToFirebase(user, {
+                  file: submission.file,
+                  ownerDisplayName: ownerLabel,
+                  title: submission.title,
+                  description: '',
+                  category: submission.detectedAspect === '9:16' ? 'short' : 'upload',
+                  visibility: 'public',
+                  aspectRatio: submission.detectedAspect,
+                  sourceLanguage: 'Auto-detected',
+                  targetLanguage: submission.targetLanguage.name,
+                  sfxPreset: 'none',
+                  durationSec: 20,
+                  fileName: submission.file.name,
+                  fileSizeBytes: submission.file.size,
+                  tags: '',
+                  onUploadProgress: (pct) => {
+                    trackProgress({
+                      percent: pct,
+                      loadedBytes: Math.round((pct / 100) * submission.file.size),
+                      totalBytes: submission.file.size,
+                      stage: pct >= 100 ? 'done' : 'uploading',
+                    });
+                  },
+                });
+                if (!cloudRes.storageUploaded || !cloudRes.record.videoUrl) {
+                  throw new Error(
+                    cloudRes.storageNote ||
+                      'Firebase Storage is not enabled on this project yet and no media server is connected.'
+                  );
+                }
+                savedFirebaseRecord = cloudRes.record;
+                await removeUploadJob(jobId);
+                void refreshPendingJobs();
+                setPublicUploads((prev) => [
+                  cloudRes.record,
+                  ...prev.filter((v) => v.id !== cloudRes.record.id),
+                ]);
+                setMyUploads((prev) => [
+                  cloudRes.record,
+                  ...prev.filter((v) => v.id !== cloudRes.record.id),
+                ]);
+                if (!backgroundOnly) {
+                  setActiveFirebaseId(cloudRes.record.id);
+                  activeFirebaseRef.current = cloudRes.record;
+                  setVideoObjectUrl(cloudRes.record.videoUrl);
+                }
+                setSaveNotice(`"${submission.title}" saved to Firebase Cloud for all users.`);
+                window.setTimeout(() => setSaveNotice(null), 4000);
+              } else {
+                throw uploadErr;
+              }
+            } else {
+              throw uploadErr;
+            }
+          }
+        } catch (finalErr) {
           const msg =
-            uploadErr instanceof Error
-              ? uploadErr.message
-              : 'Could not upload video to Onshort server.';
+            finalErr instanceof Error
+              ? finalErr.message
+              : 'Could not complete upload.';
+          await updateUploadJobStatus(jobId, {
+            status: 'failed',
+            errorMessage: msg,
+          });
+          void refreshPendingJobs();
           setErrorBanner(msg);
+          if (objectUrl && backgroundOnly && objectUrl.startsWith('blob:')) {
+            URL.revokeObjectURL(objectUrl);
+          }
           throw new Error(msg);
         } finally {
           window.setTimeout(() => setServerUploadProgress(null), 900);
         }
+      }
+
+      if (backgroundOnly) {
+        if (objectUrl && objectUrl.startsWith('blob:')) {
+          URL.revokeObjectURL(objectUrl);
+        }
+        return;
+      }
+
+      // Check whether the user minimized UploadModal to keep browsing while uploading
+      stayedInForeground = uploadModalOpenRef.current || Boolean(existingServerVideo) || Boolean(preImported);
+
+      if (!stayedInForeground) {
+        if (objectUrl && objectUrl.startsWith('blob:')) {
+          URL.revokeObjectURL(objectUrl);
+        }
+        onUploadSaved?.();
+        return;
       }
 
       if (savedServerVideo) {
@@ -1246,31 +1497,6 @@ export default function App() {
       } else {
         activeServerRef.current = null;
         setActiveServerId(null);
-      }
-
-      // 2. Also sync metadata to Firebase cloud if signed in (non-blocking)
-      if (!existingServerVideo && user) {
-        void saveVideoToFirebase(user, {
-          file: submission.file,
-          title: submission.title,
-          description: '',
-          category: submission.detectedAspect === '9:16' ? 'short' : 'upload',
-          visibility: 'public',
-          aspectRatio: submission.detectedAspect,
-          sourceLanguage: 'Auto-detected',
-          targetLanguage: submission.targetLanguage.name,
-          sfxPreset: 'none',
-          posterUrl: savedServerVideo?.posterUrl || '',
-          durationSec: savedServerVideo?.durationSec || 20,
-          fileName: submission.file.name,
-          fileSizeBytes: submission.file.size,
-          tags: '',
-        })
-          .then((saved) => {
-            setActiveFirebaseId(saved.record.id);
-            setMyUploads((prev) => [saved.record, ...prev]);
-          })
-          .catch(() => undefined);
       }
 
       // Show Watch immediately and close UploadModal while AI Auto-Dub runs live!
@@ -1285,6 +1511,7 @@ export default function App() {
 
       let duration =
         savedServerVideo?.durationSec ||
+        savedFirebaseRecord?.durationSec ||
         preImported?.info?.durationSec ||
         (objectUrl ? await readVideoDuration(objectUrl) : 20);
       if (runId !== runIdRef.current) return;
@@ -1298,7 +1525,7 @@ export default function App() {
         setConvertingInWatch(true);
         setProcessingLabel(`Converting ${submission.file.name} for built-in playback…`);
         try {
-          const convResp = await fetch('/api/media/import', {
+          const convResp = await fetch(resolveApiUrl('/api/media/import'), {
             method: 'POST',
             headers: {
               'Content-Type': 'application/octet-stream',
@@ -1360,7 +1587,7 @@ export default function App() {
           )
         );
         if (savedServerVideo.audioUrl) {
-          void fetch(savedServerVideo.audioUrl, { cache: 'no-store' })
+          void fetch(resolveApiUrl(savedServerVideo.audioUrl), { cache: 'no-store' })
             .then(async (resp) => {
               if (!resp.ok || runId !== runIdRef.current) return;
               const wavBlob = await resp.blob();
@@ -1492,7 +1719,7 @@ export default function App() {
               mimeType = submission.file.type || 'video/mp4';
             }
 
-            const resp = await fetch('/api/dub/analyze-chunk', {
+            const resp = await fetch(resolveApiUrl('/api/dub/analyze-chunk'), {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
@@ -1739,7 +1966,7 @@ export default function App() {
                   if (!spk) return;
                   try {
                     const voice = spk.customVoice || VOICE_PRESETS[spk.activeProfile].geminiVoice;
-                    const ttsResp = await fetch('/api/dub/synthesize-segment', {
+                    const ttsResp = await fetch(resolveApiUrl('/api/dub/synthesize-segment'), {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
                       body: JSON.stringify({
@@ -1813,8 +2040,41 @@ export default function App() {
         }
       }
     },
-    [getAudioContext, startPlayback, stopAllAudioSources, synthesizeOneSegment, user]
+    [effectiveUser, getAudioContext, refreshPendingJobs, startPlayback, stopAllAudioSources, synthesizeOneSegment, user]
   );
+
+  // Crash-resilient IndexedDB background upload auto-resume on app startup
+  const startupResumeDoneRef = useRef(false);
+  useEffect(() => {
+    if (startupResumeDoneRef.current) return;
+    startupResumeDoneRef.current = true;
+    void (async () => {
+      const resumable = await listResumableUploadJobs();
+      if (resumable.length === 0) return;
+      for (const job of resumable) {
+        try {
+          setSaveNotice(`Resuming background upload for "${job.title}"…`);
+          const file = jobBlobToFile(job);
+          const lang =
+            TARGET_LANGUAGES.find((l) => l.code === job.targetLanguageCode) || selectedLanguage;
+          await handleUploadSubmit(
+            {
+              file,
+              title: job.title,
+              targetLanguage: lang,
+              detectedAspect: job.aspectRatio,
+            },
+            null,
+            undefined,
+            null,
+            { existingJobId: job.id, backgroundOnly: true }
+          );
+        } catch {
+          // status updated to failed in IndexedDB cleanly
+        }
+      }
+    })();
+  }, [handleUploadSubmit, selectedLanguage]);
 
   // Trigger live AI dubbing directly on an already-saved Firebase video (via its Storage URL)
   const handleRunDubOnActiveFirebase = useCallback(async () => {
@@ -1877,7 +2137,7 @@ export default function App() {
           );
           return;
         }
-        const audioUrl = rec.audioUrl || `/api/library/${encodeURIComponent(rec.id)}/audio`;
+        const audioUrl = resolveApiUrl(rec.audioUrl || `/api/library/${encodeURIComponent(rec.id)}/audio`);
         const wavResp = await fetch(audioUrl, { cache: 'no-store' });
         if (!wavResp.ok) {
           throw new Error('Could not load separated audio track for Auto-Dub.');
@@ -1975,7 +2235,7 @@ export default function App() {
 
       // Load original audio waveform buffer in background for clean Original / Dub ducking
       if (vid.audioSeparated) {
-        void fetch(vid.audioUrl || `/api/library/${encodeURIComponent(vid.id)}/audio`, {
+        void fetch(resolveApiUrl(vid.audioUrl || `/api/library/${encodeURIComponent(vid.id)}/audio`), {
           cache: 'no-store',
         })
           .then(async (resp) => {
@@ -2075,7 +2335,7 @@ export default function App() {
               chunk.startSec,
               chunk.endSec
             );
-            const resp = await fetch('/api/dub/analyze-chunk', {
+            const resp = await fetch(resolveApiUrl('/api/dub/analyze-chunk'), {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
@@ -2256,7 +2516,7 @@ export default function App() {
     setErrorBanner(null);
     setProcessingLabel('Converting video codec for built-in playback…');
     try {
-      const resp = await fetch('/api/media/import', {
+      const resp = await fetch(resolveApiUrl('/api/media/import'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/octet-stream',
@@ -2456,7 +2716,7 @@ export default function App() {
       const durationSec = audioBuffer.duration;
       dubBuffersRef.current.set(segmentId, audioBuffer);
 
-      const authorLabel = user?.displayName?.split(' ')[0] || 'My Voice';
+      const authorLabel = effectiveUser?.displayName?.split(' ')[0] || 'My Voice';
       const rmsGain = rms > 0.008 ? Number(Math.max(0.55, Math.min(1.85, 0.14 / rms)).toFixed(3)) : 1.0;
 
       const updatedRaw = segmentsRef.current.map((seg) =>
@@ -2485,7 +2745,7 @@ export default function App() {
       window.setTimeout(() => setSaveNotice(null), 2800);
       void handlePreviewSegment(segmentId);
     },
-    [getAudioContext, handlePreviewSegment, persistCurrentBundle, user]
+    [effectiveUser, getAudioContext, handlePreviewSegment, persistCurrentBundle]
   );
 
   const handleLanguageChangeInWatch = useCallback(
@@ -2576,10 +2836,8 @@ export default function App() {
       if (user) {
         try {
           await updateVideoTargetSettings(vid.id, { visibility: nextVis });
-          const rows = await listPublicVideos();
-          setPublicUploads(rows);
         } catch {
-          // ignore
+          // ignore if video lives on REST vault only
         }
       }
       setSaveNotice(
@@ -2669,15 +2927,15 @@ export default function App() {
                   <Search className="h-4 w-4" aria-hidden="true" />
                 </button>
 
-                {user ? (
+                {effectiveUser ? (
                   <button
                     type="button"
                     onClick={() => void handleSignOut()}
-                    aria-label={`Sign out (${user.displayName || 'Account'})`}
+                    aria-label={`Sign out (${effectiveUser.displayName || 'Account'})`}
                     className="flex h-9 items-center gap-1.5 rounded-full border border-white/15 bg-[#0D0D0D] px-3 text-xs font-medium text-white hover:border-white"
                   >
                     <span className="hidden max-w-[90px] truncate sm:inline">
-                      {user.displayName || 'Account'}
+                      {effectiveUser.displayName || 'Account'}
                     </span>
                     <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
                   </button>
@@ -2773,6 +3031,9 @@ export default function App() {
         <LibraryView
           serverVideos={serverVideos}
           bookmarkedCards={bookmarkedCards}
+          pendingJobs={pendingJobs}
+          vaultSupported={vaultSupported}
+          firebaseSignedIn={Boolean(user)}
           fallbackPoster=""
           onWatchServerVideo={(vid, pref) => void openServerVideo(vid, pref)}
           onToggleServerVisibility={handleToggleServerVisibility}
@@ -2792,6 +3053,40 @@ export default function App() {
           }}
           onOpenUpload={() => setShowUploadModal(true)}
           onToggleBookmark={(card) => void handleToggleBookmark(card)}
+          onRetryJob={(jobId) => {
+            void resetJobForRetry(jobId).then((job) => {
+              if (!job) return;
+              const lang =
+                TARGET_LANGUAGES.find((l) => l.code === job.targetLanguageCode) || selectedLanguage;
+              void handleUploadSubmit(
+                {
+                  file: jobBlobToFile(job),
+                  title: job.title,
+                  targetLanguage: lang,
+                  detectedAspect: job.aspectRatio,
+                },
+                null,
+                undefined,
+                null,
+                { existingJobId: job.id, backgroundOnly: true }
+              ).catch(() => undefined);
+            });
+          }}
+          onCancelJob={(jobId) => {
+            void removeUploadJob(jobId).then(() => refreshPendingJobs());
+          }}
+          onConnectGoogleCloud={() => {
+            void signInWithGoogle()
+              .then(() => {
+                setSaveNotice('Connected Google Cloud Sync for cross-device uploads.');
+                window.setTimeout(() => setSaveNotice(null), 3000);
+              })
+              .catch((err) => {
+                setErrorBanner(
+                  err instanceof Error ? err.message : 'Google Cloud sign-in was cancelled.'
+                );
+              });
+          }}
         />
       )}
 
@@ -3355,6 +3650,17 @@ export default function App() {
           }}
         />
       )}
+
+      {/* Auth Modal (Custom Username & Password login) */}
+      <AuthModal
+        open={showAuthModal}
+        onClose={() => setShowAuthModal(false)}
+        onSuccess={(usr) => {
+          setCustomUser(usr);
+          setSaveNotice(`Welcome back, ${usr.displayName}! Signed in successfully.`);
+          setTimeout(() => setSaveNotice(null), 3000);
+        }}
+      />
 
       {/* Bottom Task Bar */}
       <BottomTaskBar

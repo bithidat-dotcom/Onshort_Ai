@@ -29,6 +29,7 @@ import {
   type TranscodeMode,
 } from '../utils/mediaCompat';
 import { formatTimecode, validateVideoFile } from '../utils/dubbingLogic';
+import { resolveApiUrl } from '../utils/apiConfig';
 
 export interface ImportedMediaResult {
   id: string;
@@ -108,7 +109,7 @@ export function SystemVideoPlayer({ onSendToAiDub }: SystemVideoPlayerProps) {
     setError(null);
     setConvertLabel(`Preparing ${file.name} inside built-in system player…`);
     try {
-      const resp = await fetch('/api/media/import', {
+      const resp = await fetch(resolveApiUrl('/api/media/import'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/octet-stream',
@@ -116,11 +117,16 @@ export function SystemVideoPlayer({ onSendToAiDub }: SystemVideoPlayerProps) {
         },
         body: file,
       });
-      const data = await resp.json();
+      const rawData = await resp.json();
       if (!resp.ok) {
-        throw new Error(data?.error || 'Could not convert this video inside the built-in player.');
+        throw new Error(rawData?.error || 'Could not convert this video inside the built-in player.');
       }
-      setImported(data as ImportedMediaResult);
+      const data: ImportedMediaResult = {
+        ...rawData,
+        streamUrl: resolveApiUrl(rawData.streamUrl),
+        audioUrl: resolveApiUrl(rawData.audioUrl),
+      };
+      setImported(data);
       setActiveAudioTrack(0);
       setUsingUniversal(true);
       setSrcUrl(data.streamUrl);

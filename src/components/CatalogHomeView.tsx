@@ -44,12 +44,13 @@ function toUnifiedFromServer(vid: ServerVideoRecord): UnifiedVideoCard {
     vid.dubLanguages && vid.dubLanguages.length > 0
       ? `Dubbed (${vid.dubLanguages.join(', ').toUpperCase()})`
       : `Auto-Dub (${vid.targetLanguage})`;
+  const ownerLabel = vid.ownerName && vid.ownerName !== 'Onshort User' ? `${vid.ownerName} · ` : '';
   return {
     id: `srv-${vid.id}`,
     title: vid.title,
     synopsis: vid.description || `${formatBytes(vid.sizeBytes)} · Protected Stream`,
     category: vid.category,
-    metaLine: `${formatShortDuration(vid.durationSec)} · ${dubTag} · ${isPublic ? 'Published' : 'Private'}`,
+    metaLine: `${ownerLabel}${formatShortDuration(vid.durationSec)} · ${dubTag} · ${isPublic ? 'Published' : 'Private'}`,
     sourceLanguage: vid.sourceLanguage,
     posterUrl: vid.posterUrl || '',
     aspectRatio: vid.aspectRatio,

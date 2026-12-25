@@ -1,3 +1,4 @@
+import { resolveApiUrl } from '../utils/apiConfig';
 import {
   computeUploadPercent,
   sanitizeHeaderText,
@@ -23,58 +24,133 @@ export interface SavedDubBundle {
   updatedAt?: number;
 }
 
+export interface BackendHealthStatus {
+  ok: boolean;
+  vaultSupported: boolean;
+  geminiConfigured: boolean;
+  authSupported: boolean;
+}
+
+function normalizeServerRecord(vid: ServerVideoRecord): ServerVideoRecord {
+  return {
+    ...vid,
+    sessionUrl: resolveApiUrl(vid.sessionUrl),
+    posterUrl: vid.posterUrl ? resolveApiUrl(vid.posterUrl) : null,
+    audioUrl: resolveApiUrl(vid.audioUrl),
+    audioPlayUrl: vid.audioPlayUrl ? resolveApiUrl(vid.audioPlayUrl) : null,
+  };
+}
+
+function normalizeProtectedSession(session: ProtectedPlaybackSession): ProtectedPlaybackSession {
+  return {
+    ...session,
+    audioPlayUrl: session.audioPlayUrl ? resolveApiUrl(session.audioPlayUrl) : null,
+    initUrl: session.initUrl ? resolveApiUrl(session.initUrl) : null,
+    segUrlTemplate: session.segUrlTemplate ? resolveApiUrl(session.segUrlTemplate) : null,
+    frameUrlTemplate: resolveApiUrl(session.frameUrlTemplate),
+    posterUrl: session.posterUrl ? resolveApiUrl(session.posterUrl) : null,
+  };
+}
+
+function clearLegacyClientVault(): void {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.removeItem('onshort_client_vault_v1');
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export async function checkBackendHealth(): Promise<BackendHealthStatus> {
+  try {
+    const resp = await fetch(resolveApiUrl('/api/health'), { cache: 'no-store' });
+    if (!resp.ok) {
+      return { ok: false, vaultSupported: false, geminiConfigured: false, authSupported: false };
+    }
+    const data = await resp.json();
+    return {
+      ok: Boolean(data?.ok),
+      vaultSupported: Boolean(data?.vaultSupported),
+      geminiConfigured: Boolean(data?.geminiConfigured),
+      authSupported: Boolean(data?.authSupported),
+    };
+  } catch {
+    return { ok: false, vaultSupported: false, geminiConfigured: false, authSupported: false };
+  }
+}
+
 export async function fetchLibraryVideos(): Promise<ServerVideoRecord[]> {
-  const resp = await fetch('/api/library', { cache: 'no-store' });
-  if (!resp.ok) return [];
-  const data = await resp.json();
-  return Array.isArray(data?.videos) ? (data.videos as ServerVideoRecord[]) : [];
+  clearLegacyClientVault();
+  try {
+    const resp = await fetch(resolveApiUrl('/api/library'), { cache: 'no-store' });
+    if (!resp.ok) return [];
+    const data = await resp.json();
+    if (!Array.isArray(data?.videos)) return [];
+    return (data.videos as ServerVideoRecord[]).map(normalizeServerRecord);
+  } catch {
+    return [];
+  }
 }
 
 export async function fetchProtectedSession(videoId: string): Promise<ProtectedPlaybackSession> {
-  const resp = await fetch(`/api/library/${encodeURIComponent(videoId)}/session`, {
+  const resp = await fetch(resolveApiUrl(`/api/library/${encodeURIComponent(videoId)}/session`), {
     cache: 'no-store',
   });
   if (!resp.ok) {
     throw new Error('Could not open protected video playback session.');
   }
-  return (await resp.json()) as ProtectedPlaybackSession;
+  const data = (await resp.json()) as ProtectedPlaybackSession;
+  return normalizeProtectedSession(data);
 }
 
 export async function fetchSavedDub(
   videoId: string,
   langCode: string
 ): Promise<SavedDubBundle | null> {
-  const resp = await fetch(
-    `/api/library/${encodeURIComponent(videoId)}/dub?lang=${encodeURIComponent(langCode)}`,
-    { cache: 'no-store' }
-  );
-  if (!resp.ok) return null;
-  const data = await resp.json();
-  if (!data || data.cached === false) return null;
-  return ((data.bundle ?? data) as SavedDubBundle) || null;
+  try {
+    const resp = await fetch(
+      resolveApiUrl(`/api/library/${encodeURIComponent(videoId)}/dub?lang=${encodeURIComponent(langCode)}`),
+      { cache: 'no-store' }
+    );
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    if (!data || data.cached === false) return null;
+    return ((data.bundle ?? data) as SavedDubBundle) || null;
+  } catch {
+    return null;
+  }
 }
 
 export async function saveVideoDub(videoId: string, bundle: SavedDubBundle): Promise<boolean> {
-  const resp = await fetch(`/api/library/${encodeURIComponent(videoId)}/dub`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(bundle),
-  });
-  return resp.ok;
+  try {
+    const resp = await fetch(resolveApiUrl(`/api/library/${encodeURIComponent(videoId)}/dub`), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(bundle),
+    });
+    return resp.ok;
+  } catch {
+    return false;
+  }
 }
 
 export async function fetchCatalogDubCache(
   catalogId: string,
   langCode: string
 ): Promise<SavedDubBundle | null> {
-  const resp = await fetch(
-    `/api/dub/catalog-cache/${encodeURIComponent(catalogId)}/${encodeURIComponent(langCode)}`,
-    { cache: 'no-store' }
-  );
-  if (!resp.ok) return null;
-  const data = await resp.json();
-  if (!data || data.cached === false) return null;
-  return ((data.bundle ?? data) as SavedDubBundle) || null;
+  try {
+    const resp = await fetch(
+      resolveApiUrl(`/api/dub/catalog-cache/${encodeURIComponent(catalogId)}/${encodeURIComponent(langCode)}`),
+      { cache: 'no-store' }
+    );
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    if (!data || data.cached === false) return null;
+    return ((data.bundle ?? data) as SavedDubBundle) || null;
+  } catch {
+    return null;
+  }
 }
 
 export async function saveCatalogDubCache(
@@ -83,7 +159,7 @@ export async function saveCatalogDubCache(
   bundle: SavedDubBundle
 ): Promise<void> {
   await fetch(
-    `/api/dub/catalog-cache/${encodeURIComponent(catalogId)}/${encodeURIComponent(langCode)}`,
+    resolveApiUrl(`/api/dub/catalog-cache/${encodeURIComponent(catalogId)}/${encodeURIComponent(langCode)}`),
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -102,14 +178,18 @@ export async function updateLibraryVideoMeta(
     sfxPreset: string;
   }>
 ): Promise<ServerVideoRecord | null> {
-  const resp = await fetch(`/api/library/${encodeURIComponent(videoId)}`, {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(updates),
-  });
-  if (!resp.ok) return null;
-  const data = await resp.json();
-  return (data?.video as ServerVideoRecord) || null;
+  try {
+    const resp = await fetch(resolveApiUrl(`/api/library/${encodeURIComponent(videoId)}`), {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(updates),
+    });
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    return data?.video ? normalizeServerRecord(data.video as ServerVideoRecord) : null;
+  } catch {
+    return null;
+  }
 }
 
 export function uploadVideoToLibrary(
@@ -137,7 +217,13 @@ export function uploadVideoToLibrary(
       }
     };
 
-    xhr.open('POST', '/api/library/upload', true);
+    const failWithCode = (message: string, code: string) => {
+      const err = new Error(message) as Error & { code?: string };
+      err.code = code;
+      reject(err);
+    };
+
+    xhr.open('POST', resolveApiUrl('/api/library/upload'), true);
     xhr.setRequestHeader('Content-Type', 'application/octet-stream');
     xhr.setRequestHeader('X-File-Name', sanitizeHeaderText(file.name, 120));
     xhr.setRequestHeader('X-Title', sanitizeHeaderText(meta.title, 120));
@@ -190,23 +276,34 @@ export function uploadVideoToLibrary(
             totalBytes: file.size,
             stage: 'done',
           });
-          resolve(parsed.video as ServerVideoRecord);
+          resolve(normalizeServerRecord(parsed.video as ServerVideoRecord));
           return;
         }
-        reject(new Error(parsed?.error || `Upload failed with status ${xhr.status}`));
+        if (xhr.status === 404 || xhr.status === 501) {
+          failWithCode(
+            parsed?.error ||
+              'Onshort media server is not connected on this host. Connect Google Cloud Sync or configure your media server URL.',
+            'VAULT_UNAVAILABLE'
+          );
+          return;
+        }
+        failWithCode(parsed?.error || `Upload failed with status ${xhr.status}.`, 'UPLOAD_FAILED');
       } catch {
-        reject(new Error('Invalid server response during upload.'));
+        failWithCode(`Upload failed with unexpected server response (${xhr.status}).`, 'UPLOAD_FAILED');
       }
     };
 
     xhr.onerror = () => {
       clearStageTimer();
-      reject(new Error('Network error while uploading video to Onshort server.'));
+      failWithCode(
+        'Network interrupted while uploading. Your video stays saved in the background queue and will retry automatically.',
+        'NETWORK_ERROR'
+      );
     };
 
     xhr.onabort = () => {
       clearStageTimer();
-      reject(new Error('Upload was cancelled.'));
+      failWithCode('Upload was cancelled.', 'ABORTED');
     };
 
     xhr.send(file);
@@ -217,14 +314,18 @@ export async function toggleServerVideoLike(
   videoId: string,
   liked: boolean
 ): Promise<number | null> {
-  const resp = await fetch(`/api/library/${encodeURIComponent(videoId)}/like`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ liked }),
-  });
-  if (!resp.ok) return null;
-  const data = await resp.json();
-  return typeof data?.likesCount === 'number' ? data.likesCount : null;
+  try {
+    const resp = await fetch(resolveApiUrl(`/api/library/${encodeURIComponent(videoId)}/like`), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ liked }),
+    });
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    return typeof data?.likesCount === 'number' ? data.likesCount : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function analyzeServerVideoChunk(params: {
@@ -236,7 +337,7 @@ export async function analyzeServerVideoChunk(params: {
   knownSpeakers: Array<{ id: string; label: string; profile: string; voice?: string }>;
 }) {
   const resp = await fetch(
-    `/api/library/${encodeURIComponent(params.videoId)}/analyze-internal`,
+    resolveApiUrl(`/api/library/${encodeURIComponent(params.videoId)}/analyze-internal`),
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -266,19 +367,29 @@ export async function translateMultiLanguagesWithHio2(params: {
     originalText: string;
   }>;
 }): Promise<Array<{ code: string; translations: Array<{ id: string; translatedText: string }> }>> {
-  const resp = await fetch('/api/hio2/translate-multi', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(params),
-  });
-  if (!resp.ok) return [];
-  const data = await resp.json();
-  return Array.isArray(data?.byLanguage) ? data.byLanguage : [];
+  try {
+    const resp = await fetch(resolveApiUrl('/api/hio2/translate-multi'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+    });
+    if (!resp.ok) return [];
+    const data = await resp.json();
+    return Array.isArray(data?.byLanguage) ? data.byLanguage : [];
+  } catch {
+    return [];
+  }
 }
 
 export async function deleteLibraryVideoById(id: string): Promise<boolean> {
-  const resp = await fetch(`/api/library/${encodeURIComponent(id)}`, { method: 'DELETE' });
-  if (!resp.ok) return false;
-  const data = await resp.json();
-  return Boolean(data?.removed);
+  try {
+    const resp = await fetch(resolveApiUrl(`/api/library/${encodeURIComponent(id)}`), {
+      method: 'DELETE',
+    });
+    if (!resp.ok) return false;
+    const data = await resp.json();
+    return Boolean(data?.removed);
+  } catch {
+    return false;
+  }
 }

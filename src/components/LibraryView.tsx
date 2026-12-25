@@ -1,10 +1,14 @@
-import { Bookmark, Globe, HardDrive, Lock, Play, Plus, Smartphone, Trash2 } from 'lucide-react';
+import { Bookmark, Cloud, Globe, HardDrive, Loader2, Lock, Play, Plus, RefreshCw, Smartphone, Trash2 } from 'lucide-react';
 import type { UnifiedVideoCard } from './CatalogHomeView';
 import { formatBytes, formatShortDuration, type ServerVideoRecord } from '../utils/libraryFormat';
+import type { UploadJobRecord } from '../utils/uploadQueueLogic';
 
 interface LibraryViewProps {
   serverVideos: ServerVideoRecord[];
   bookmarkedCards: UnifiedVideoCard[];
+  pendingJobs?: UploadJobRecord[];
+  vaultSupported?: boolean;
+  firebaseSignedIn?: boolean;
   fallbackPoster: string;
   onWatchServerVideo: (video: ServerVideoRecord, preferVertical: boolean) => void;
   onToggleServerVisibility: (video: ServerVideoRecord) => void;
@@ -13,11 +17,17 @@ interface LibraryViewProps {
   onOpenReels: (startId?: string) => void;
   onOpenUpload: () => void;
   onToggleBookmark: (card: UnifiedVideoCard) => void;
+  onRetryJob?: (jobId: string) => void;
+  onCancelJob?: (jobId: string) => void;
+  onConnectGoogleCloud?: () => void;
 }
 
 export function LibraryView({
   serverVideos,
   bookmarkedCards,
+  pendingJobs = [],
+  vaultSupported = true,
+  firebaseSignedIn = false,
   fallbackPoster,
   onWatchServerVideo,
   onToggleServerVisibility,
@@ -26,6 +36,9 @@ export function LibraryView({
   onOpenReels,
   onOpenUpload,
   onToggleBookmark,
+  onRetryJob,
+  onCancelJob,
+  onConnectGoogleCloud,
 }: LibraryViewProps) {
   return (
     <main className="mx-auto w-full max-w-[1280px] space-y-8 bg-black px-4 pb-36 pt-5 sm:px-6">
@@ -46,6 +59,79 @@ export function LibraryView({
           Upload Video
         </button>
       </div>
+
+      {/* Cloud Connection Notice when hosted statically without Express media vault */}
+      {!vaultSupported && !firebaseSignedIn && onConnectGoogleCloud && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/20 bg-[#0D0D0D] px-4 py-3 text-xs">
+          <div className="flex items-center gap-2.5 text-white/85">
+            <Cloud className="h-4 w-4 shrink-0 text-white" aria-hidden="true" />
+            <span>
+              Running without a connected media server. Connect Google Cloud Sync to save &amp; share uploads across all users.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={onConnectGoogleCloud}
+            className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-white px-3 text-xs font-semibold text-black hover:bg-white/90"
+          >
+            Connect Cloud Sync
+          </button>
+        </div>
+      )}
+
+      {/* Active / Queued Background Uploads (persisted in IndexedDB across crashes & Back) */}
+      {pendingJobs.length > 0 && (
+        <section className="space-y-3">
+          <div className="flex items-center justify-between border-b border-white/10 pb-2">
+            <h2 className="flex items-center gap-2 text-sm font-semibold text-white">
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-white/80" aria-hidden="true" />
+              Background Upload Queue
+            </h2>
+            <span className="font-mono text-xs text-white/55">{pendingJobs.length}</span>
+          </div>
+          <div className="space-y-2">
+            {pendingJobs.map((job) => (
+              <div
+                key={job.id}
+                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/15 bg-[#0A0A0A] px-3.5 py-2.5 text-xs"
+              >
+                <div className="min-w-0 flex-1">
+                  <p className="truncate font-semibold text-white">{job.title}</p>
+                  <p className="mt-0.5 text-[11px] text-white/60">
+                    {job.status === 'failed'
+                      ? job.errorMessage || 'Upload paused — tap Retry'
+                      : job.status === 'uploading'
+                      ? `Uploading (${job.progressPercent}%)… continues in background`
+                      : `Queued (${formatBytes(job.fileSizeBytes)})`}
+                  </p>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  {job.status === 'failed' && onRetryJob && (
+                    <button
+                      type="button"
+                      onClick={() => onRetryJob(job.id)}
+                      className="inline-flex h-8 items-center gap-1 rounded-lg bg-white px-2.5 text-[11px] font-semibold text-black hover:bg-white/90"
+                    >
+                      <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                      Retry
+                    </button>
+                  )}
+                  {onCancelJob && (
+                    <button
+                      type="button"
+                      onClick={() => onCancelJob(job.id)}
+                      aria-label={`Remove queued upload ${job.title}`}
+                      className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/20 text-white/70 hover:text-red-300"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
 
       {/* Server Saved Videos */}
       <section className="space-y-4">
@@ -140,8 +226,7 @@ export function LibraryView({
                     <div>
                       <h3 className="line-clamp-1 text-sm font-semibold text-white">{vid.title}</h3>
                       <p className="mt-1 text-xs text-white/55">
-                        {formatBytes(vid.sizeBytes)} · {vid.targetLanguage} dub ·{' '}
-                        {vid.segmentCount ? 'HD Stream' : `${vid.framesCount} frames`}
+                        {vid.ownerName || 'Onshort Creator'} · {formatBytes(vid.sizeBytes)} · {vid.targetLanguage} dub
                       </p>
                     </div>
 

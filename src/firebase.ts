@@ -64,16 +64,27 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
+export async function checkFirebaseConnection(): Promise<{ online: boolean; note?: string }> {
+  try {
+    await getDocFromServer(doc(db, 'test', 'connection'));
+    return { online: true };
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    if (msg.includes('client is offline') || msg.includes('unavailable')) {
+      return { online: false, note: 'Firebase Firestore client appears offline.' };
+    }
+    // permission-denied on /test/connection confirms Firestore server responded cleanly
+    return { online: true };
+  }
+}
+
 let connectionTested = false;
 export async function testConnection(): Promise<void> {
   if (connectionTested) return;
   connectionTested = true;
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
-    }
+  const res = await checkFirebaseConnection();
+  if (!res.online && res.note) {
+    console.warn(res.note);
   }
 }
 

@@ -33,6 +33,7 @@ import {
   fetchSavedDub,
   saveVideoDub,
 } from '../services/libraryClient';
+import { resolveApiUrl } from '../utils/apiConfig';
 import { decodeBase64WavBuffer } from '../utils/audioProcessor';
 import { computePlaybackRate, shouldSynthesizeSegment } from '../utils/dubbingLogic';
 import {
@@ -271,7 +272,7 @@ export function ReelsFeedView({
           if (!spk) return;
           const voice = spk.customVoice || VOICE_PRESETS[spk.activeProfile].geminiVoice;
           try {
-            const resp = await fetch('/api/dub/synthesize-segment', {
+            const resp = await fetch(resolveApiUrl('/api/dub/synthesize-segment'), {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
