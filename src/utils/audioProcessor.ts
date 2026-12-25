@@ -181,6 +181,29 @@ export async function decodeBase64WavBuffer(
   return ctx.decodeAudioData(buf);
 }
 
+export async function decodeBlobToWavPayload(
+  ctx: BaseAudioContext,
+  blob: Blob
+): Promise<{ audioBuffer: AudioBuffer; audioBase64: string; rms: number }> {
+  const rawBuf = await blob.arrayBuffer();
+  const decoded = await ctx.decodeAudioData(rawBuf.slice(0));
+  const targetRate = 24000;
+  const frameCount = Math.max(1, Math.ceil(decoded.duration * targetRate));
+  const offline = new OfflineAudioContext(1, frameCount, targetRate);
+  const src = offline.createBufferSource();
+  src.buffer = decoded;
+  src.connect(offline.destination);
+  src.start(0);
+  const rendered = await offline.startRendering();
+  const wavBuf = encodeFloat32ToWavArrayBuffer(rendered.getChannelData(0), targetRate);
+  const rms = computeBufferRms(rendered);
+  return {
+    audioBuffer: rendered,
+    audioBase64: arrayBufferToBase64(wavBuf),
+    rms,
+  };
+}
+
 export async function renderMixedDubWavBlob(
   durationSec: number,
   originalBuffer: AudioBuffer | null,

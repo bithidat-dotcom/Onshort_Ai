@@ -34,17 +34,17 @@ import {
   computePlaybackRate,
   findActiveSegments,
   formatTimecode,
+  planAudioChunks,
   shouldSynthesizeSegment,
 } from './utils/dubbingLogic';
 import {
   arrayBufferToBase64,
   computeBufferRms,
   decodeBase64WavBuffer,
+  decodeBlobToWavPayload,
   decodeVideoAudio,
   sliceAudioBufferTo16kWavBase64,
 } from './utils/audioProcessor';
-import { buildDemoAmbientBuffer } from './utils/demoSample';
-import { CATALOG_ITEMS, type CatalogItem } from './utils/catalogData';
 import {
   RealtimeSfxEngine,
   mapSoundLabelToSfxPreset,
@@ -60,21 +60,40 @@ import {
   signInWithGoogle,
   toggleBookmarkVideo,
   toggleLikeVideo,
+  updateVideoTargetSettings,
   type SavedVideoRecord,
 } from './services/firebaseService';
 import {
+  analyzeServerVideoChunk,
   deleteLibraryVideoById,
-  fetchCatalogDubCache,
   fetchLibraryVideos,
   fetchSavedDub,
-  saveCatalogDubCache,
   saveVideoDub,
+  toggleServerVideoLike,
+  translateMultiLanguagesWithHio2,
   updateLibraryVideoMeta,
   uploadVideoToLibrary,
   type LibraryUploadProgress,
 } from './services/libraryClient';
 import { subscribeRealtimeEvents } from './services/wsClient';
-import { assignDistinctCharacterVoices, normalizeRecommendedSfx } from './utils/autoDubEngine';
+import {
+  assignDistinctCharacterVoices,
+  autoFixDubTimeline,
+  lockSpeakerVoice,
+  normalizeRecommendedSfx,
+  runWithConcurrency,
+} from './utils/autoDubEngine';
+import {
+  HIO2_ENGINE_NAME,
+  HIO2_PARALLEL_SYNTH_WORKERS,
+  HIO2_WINDOW_SEC,
+  findHio2WindowForTime,
+  mergeHio2Segments,
+  planHio2Windows,
+  selectFastLanguageWave,
+  shouldPrefetchNextHio2Window,
+  type Hio2WindowPlan,
+} from './utils/hio2Engine';
 import { formatBytes, type ServerVideoRecord } from './utils/libraryFormat';
 import {
   CatalogHomeView,
@@ -127,7 +146,18 @@ export default function App() {
   const [publicUploads, setPublicUploads] = useState<SavedVideoRecord[]>([]);
   const [myUploads, setMyUploads] = useState<SavedVideoRecord[]>([]);
   const [bookmarks, setBookmarks] = useState<Set<string>>(new Set());
-  const [likedIds, setLikedIds] = useState<Set<string>>(new Set());
+  const [likedIds, setLikedIds] = useState<Set<string>>(() => {
+    try {
+      const raw = window.localStorage.getItem('onshort_liked_ids_v1');
+      if (raw) {
+        const arr = JSON.parse(raw);
+        if (Array.isArray(arr)) return new Set(arr.filter((x) => typeof x === 'string'));
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return new Set();
+  });
 
   // Dubbing & Player state
   const [selectedLanguage, setSelectedLanguage] = useState<TargetLanguage>(TARGET_LANGUAGES[0]);
@@ -138,9 +168,9 @@ export default function App() {
   const [showExportModal, setShowExportModal] = useState(false);
 
   const [activeProject, setActiveProject] = useState<ProjectSummary | null>(null);
-  const [activePosterUrl, setActivePosterUrl] = useState<string>(CATALOG_ITEMS[0].posterUrl);
+  const [activePosterUrl, setActivePosterUrl] = useState<string>('');
   const [activeTitle, setActiveTitle] = useState<string>('');
-  const [activeCategory, setActiveCategory] = useState<'movie' | 'kdrama' | 'short' | 'upload'>('kdrama');
+  const [activeCategory, setActiveCategory] = useState<'movie' | 'kdrama' | 'short' | 'upload'>('upload');
   const [activeFirebaseId, setActiveFirebaseId] = useState<string | null>(null);
   const [activeServerId, setActiveServerId] = useState<string | null>(null);
   const [videoObjectUrl, setVideoObjectUrl] = useState<string | null>(null);
@@ -161,6 +191,32 @@ export default function App() {
   const [processingLabel, setProcessingLabel] = useState('');
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [busySpeakerIds, setBusySpeakerIds] = useState<Set<string>>(new Set());
+
+  // Hio-2 Rolling 25m/23m Lookahead & Multi-Language Pre-Dub State
+  const [hio2WaitingWindowStart, setHio2WaitingWindowStart] = useState(false);
+  const [hio2PreparedUntilSec, setHio2PreparedUntilSec] = useState(0);
+  const [hio2PrefetchLabel, setHio2PrefetchLabel] = useState('');
+  const [hio2ReadyLanguages, setHio2ReadyLanguages] = useState<string[]>([]);
+  const hio2InFlightWindowRef = useRef<number | null>(null);
+  const processHio2WindowRef = useRef<((win: Hio2WindowPlan) => Promise<void>) | null>(null);
+  const hio2MultiLangRunRef = useRef<number>(0);
+  const hio2ContextRef = useRef<{
+    videoId: string | null;
+    file: File | null;
+    audioBuffer: AudioBuffer | null;
+    sourceLang: string;
+    sfxPreset: SfxPresetId;
+    targetLang: TargetLanguage;
+    totalDurationSec: number;
+  }>({
+    videoId: null,
+    file: null,
+    audioBuffer: null,
+    sourceLang: 'Auto-detected',
+    sfxPreset: 'none',
+    targetLang: TARGET_LANGUAGES[0],
+    totalDurationSec: 0,
+  });
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTimeSec, setCurrentTimeSec] = useState(0);
@@ -403,38 +459,31 @@ export default function App() {
   );
 
   const reelCards = useMemo<UnifiedVideoCard[]>(() => {
-    const cards: UnifiedVideoCard[] = serverVideos
-      .filter((vid) => vid.visibility !== 'private')
-      .map((vid) => ({
-        id: `srv-${vid.id}`,
+    const seen = new Set<string>();
+    const cards: UnifiedVideoCard[] = [];
+    for (const vid of serverVideos) {
+      if (vid.visibility === 'private') continue;
+      const cardId = `srv-${vid.id}`;
+      seen.add(cardId);
+      cards.push({
+        id: cardId,
         title: vid.title,
-        synopsis: vid.description || `${formatBytes(vid.sizeBytes)} · Saved on server`,
+        synopsis: vid.description || `${formatBytes(vid.sizeBytes)} · Protected Stream`,
         category: vid.category,
-        metaLine: `${vid.targetLanguage} auto-dub`,
+        metaLine: `${vid.targetLanguage} Auto-Dub`,
         sourceLanguage: vid.sourceLanguage,
-        posterUrl: vid.posterUrl || CATALOG_ITEMS[2].posterUrl,
+        posterUrl: vid.posterUrl || '',
         aspectRatio: vid.aspectRatio,
         sfxPreset: vid.sfxPreset || 'none',
+        likesCount: Math.max(0, Number(vid.likesCount) || 0),
         isFirebase: false,
         isServer: true,
         serverRef: vid,
-      }));
-    for (const item of CATALOG_ITEMS) {
-      cards.push({
-        id: item.id,
-        title: item.title,
-        synopsis: item.synopsis,
-        category: item.category,
-        metaLine: `${item.year} · ${item.rating}`,
-        sourceLanguage: item.sourceLanguage,
-        posterUrl: item.posterUrl,
-        aspectRatio: item.aspectRatio,
-        sfxPreset: item.sfxPreset,
-        isFirebase: false,
-        catalogRef: item,
       });
     }
     for (const rec of publicUploads) {
+      if (seen.has(rec.id)) continue;
+      seen.add(rec.id);
       cards.push({
         id: rec.id,
         title: rec.title,
@@ -442,9 +491,10 @@ export default function App() {
         category: rec.category,
         metaLine: rec.ownerName,
         sourceLanguage: rec.sourceLanguage,
-        posterUrl: rec.posterUrl || CATALOG_ITEMS[2].posterUrl,
+        posterUrl: rec.posterUrl || '',
         aspectRatio: rec.aspectRatio,
         sfxPreset: rec.sfxPreset || 'none',
+        likesCount: 0,
         isFirebase: true,
         firebaseRef: rec,
       });
@@ -577,9 +627,32 @@ export default function App() {
         const next = new Set(prev);
         if (willLike) next.add(item.id);
         else next.delete(item.id);
+        try {
+          window.localStorage.setItem('onshort_liked_ids_v1', JSON.stringify(Array.from(next)));
+        } catch {
+          // ignore storage errors
+        }
         return next;
       });
-      if (user && item.isFirebase) {
+      if (item.isServer && item.serverRef) {
+        const targetId = item.serverRef.id;
+        setServerVideos((prev) =>
+          prev.map((v) =>
+            v.id === targetId
+              ? {
+                  ...v,
+                  likesCount: Math.max(0, (Number(v.likesCount) || 0) + (willLike ? 1 : -1)),
+                }
+              : v
+          )
+        );
+        const persistedCount = await toggleServerVideoLike(targetId, willLike);
+        if (typeof persistedCount === 'number') {
+          setServerVideos((prev) =>
+            prev.map((v) => (v.id === targetId ? { ...v, likesCount: persistedCount } : v))
+          );
+        }
+      } else if (user && item.isFirebase) {
         try {
           await toggleLikeVideo(user.uid, item.id, willLike);
         } catch {
@@ -871,11 +944,24 @@ export default function App() {
       if (videoRef.current && activeProject && !activeProject.isDemoSample) {
         videoRef.current.currentTime = clamped;
       }
+      if (
+        activeProject &&
+        activeProject.durationSec > hio2PreparedUntilSec &&
+        clamped >= Math.max(0, hio2PreparedUntilSec - 120)
+      ) {
+        const targetWin = findHio2WindowForTime(clamped, activeProject.durationSec);
+        if (
+          targetWin.endSec > hio2PreparedUntilSec &&
+          hio2InFlightWindowRef.current !== targetWin.windowIndex
+        ) {
+          void processHio2WindowRef.current?.(targetWin);
+        }
+      }
       if (isPlaying) {
         startPlayback(clamped);
       }
     },
-    [activeProject, isPlaying, startPlayback]
+    [activeProject, hio2PreparedUntilSec, isPlaying, startPlayback]
   );
 
   const hydrateDubBundle = useCallback(
@@ -991,15 +1077,12 @@ export default function App() {
         const toSynth = updatedSegments.filter((s) => shouldSynthesizeSegment(s, animalMode));
         let synthErrorCount = 0;
         let lastSynthError = '';
-        let autoStarted = false;
-        for (let i = 0; i < toSynth.length; i += 1) {
-          if (runId !== runIdRef.current) return latestSegments;
-          const targetSeg = toSynth[i];
+        let completedCount = 0;
+
+        await runWithConcurrency(toSynth, 4, async (targetSeg) => {
+          if (runId !== runIdRef.current) return;
           const speaker = speakerMap.get(targetSeg.speakerId);
-          if (!speaker) continue;
-          setProcessingLabel(
-            `Generating ${speaker.label} (${speaker.activeProfile}) · ${i + 1}/${toSynth.length}`
-          );
+          if (!speaker) return;
           try {
             const synthSeg = await synthesizeOneSegment(
               targetSeg,
@@ -1008,11 +1091,14 @@ export default function App() {
               animalMode,
               syncFit
             );
-            if (runId !== runIdRef.current) return latestSegments;
+            if (runId !== runIdRef.current) return;
+            completedCount += 1;
+            setProcessingLabel(
+              `Fast parallel voice dubbing · ${completedCount}/${toSynth.length}`
+            );
             latestSegments = latestSegments.map((p) => (p.id === synthSeg.id ? synthSeg : p));
             setSegments((prev) => prev.map((p) => (p.id === synthSeg.id ? synthSeg : p)));
-            if (options?.autoStartOnFirstReady && !autoStarted) {
-              autoStarted = true;
+            if (options?.autoStartOnFirstReady && completedCount === 1) {
               void startPlayback(0);
             }
           } catch (err) {
@@ -1028,7 +1114,14 @@ export default function App() {
               )
             );
           }
+        });
+
+        if (runId === runIdRef.current && latestSegments.length > 0) {
+          const autoFixed = autoFixDubTimeline(latestSegments, durationSec);
+          latestSegments = autoFixed.segments;
+          setSegments(autoFixed.segments);
         }
+
         if (synthErrorCount > 0 && runId === runIdRef.current) {
           setErrorBanner(
             `Voice dubbing failed on ${synthErrorCount}/${toSynth.length} lines: ${lastSynthError}`
@@ -1049,91 +1142,6 @@ export default function App() {
       return latestSegments;
     },
     [startPlayback, synthesizeOneSegment]
-  );
-
-  // Open a catalog Movie / K-Drama / Short inside Watch & Live AI Dub player
-  const openCatalogItem = useCallback(
-    async (item: CatalogItem, preferVertical: boolean) => {
-      stopAllAudioSources();
-      getAudioContext();
-      const runId = ++runIdRef.current;
-      setErrorBanner(null);
-      setIsPlaying(false);
-      setCurrentTimeSec(0);
-      dubBuffersRef.current.clear();
-
-      if (videoObjectUrl && videoObjectUrl.startsWith('blob:')) {
-        URL.revokeObjectURL(videoObjectUrl);
-      }
-      setVideoObjectUrl(null);
-      activeFirebaseRef.current = null;
-      activeServerRef.current = null;
-      setActiveFirebaseId(null);
-      setActiveServerId(null);
-      setActiveLocalFile(null);
-      setUniversalSession(null);
-      setConvertingInWatch(false);
-      setActiveTitle(item.title);
-      setActivePosterUrl(item.posterUrl);
-      setActiveCategory(item.category);
-      setAspectMode(preferVertical ? '9:16' : item.aspectRatio);
-      setSfxPreset(item.sfxPreset);
-      setRoute('watch');
-
-      setActiveProject({
-        fileName: `${item.id}.mp4`,
-        fileSizeBytes: 18_400_000,
-        mimeType: 'video/mp4',
-        durationSec: item.durationSec,
-        isDemoSample: true,
-        sourceLanguage: item.sourceLanguage,
-      });
-      setSpeakers(item.speakers);
-      setSegments(item.segments);
-      setSelectedSegmentId(item.segments[0]?.id || null);
-      setChunks([{ index: 0, startSec: 0, endSec: item.durationSec, status: 'analyzing' }]);
-
-      const { buffer, peaks } = await buildDemoAmbientBuffer();
-      if (runId !== runIdRef.current) return;
-      originalBufferRef.current = buffer;
-      setWaveformPeaks(peaks);
-
-      const cached = await fetchCatalogDubCache(item.id, selectedLanguage.code);
-      if (runId !== runIdRef.current) return;
-      if (cached && (await hydrateDubBundle(runId, cached, item.durationSec))) {
-        return;
-      }
-
-      const finalSegs = await translateAndSynthesizeAll(
-        runId,
-        item.durationSec,
-        selectedLanguage,
-        item.segments,
-        item.speakers,
-        mix.animalDubMode,
-        mix.syncRateFitting
-      );
-      if (runId === runIdRef.current && finalSegs.some((s) => s.status === 'ready')) {
-        void saveCatalogDubCache(item.id, selectedLanguage.code, {
-          targetLanguageCode: selectedLanguage.code,
-          targetLanguageName: selectedLanguage.name,
-          sourceLanguage: item.sourceLanguage,
-          recommendedSfxPreset: item.sfxPreset,
-          speakers: item.speakers,
-          segments: finalSegs,
-        });
-      }
-    },
-    [
-      getAudioContext,
-      hydrateDubBundle,
-      mix.animalDubMode,
-      mix.syncRateFitting,
-      selectedLanguage,
-      stopAllAudioSources,
-      translateAndSynthesizeAll,
-      videoObjectUrl,
-    ]
   );
 
   const readVideoDuration = (objectUrl: string): Promise<number> =>
@@ -1187,7 +1195,7 @@ export default function App() {
       setAspectMode(submission.detectedAspect);
       setSelectedLanguage(submission.targetLanguage);
       setSfxPreset('none');
-      setActivePosterUrl(existingServerVideo?.posterUrl || CATALOG_ITEMS[0].posterUrl);
+      setActivePosterUrl(existingServerVideo?.posterUrl || '');
 
       // 1. Save video into the Onshort Protected Frame-by-Frame & Separate-Audio Vault!
       getAudioContext();
@@ -1252,7 +1260,7 @@ export default function App() {
           sourceLanguage: 'Auto-detected',
           targetLanguage: submission.targetLanguage.name,
           sfxPreset: 'none',
-          posterUrl: savedServerVideo?.posterUrl || CATALOG_ITEMS[0].posterUrl,
+          posterUrl: savedServerVideo?.posterUrl || '',
           durationSec: savedServerVideo?.durationSec || 20,
           fileName: submission.file.name,
           fileSizeBytes: submission.file.size,
@@ -1317,67 +1325,110 @@ export default function App() {
       }
       if (runId !== runIdRef.current) return;
 
-      setActiveProject({
+      const initialProjectSummary: ProjectSummary = {
         fileName: submission.file.name,
         fileSizeBytes: submission.file.size,
-        mimeType: savedServerVideo?.mimeType || (activeMedia ? 'video/mp4' : submission.file.type || 'video/mp4'),
-        durationSec: duration,
+        mimeType:
+          savedServerVideo?.mimeType ||
+          (activeMedia ? 'video/mp4' : submission.file.type || 'video/mp4'),
+        durationSec: Math.max(2, duration),
         isDemoSample: false,
         sourceLanguage: 'Detecting…',
-      });
+      };
+      projectRef.current = initialProjectSummary;
+      setActiveProject(initialProjectSummary);
 
-      let decoded: Awaited<ReturnType<typeof decodeVideoAudio>>;
-      try {
-        // Prefer the pre-separated server audio track for ultra-fast Auto-Dub (no video re-decode!).
-        let fastSource: File = submission.file;
-        if (savedServerVideo?.audioSeparated && savedServerVideo.audioUrl) {
-          const fastResp = await fetch(savedServerVideo.audioUrl, { cache: 'no-store' });
-          if (fastResp.ok) {
-            const wavBlob = await fastResp.blob();
-            if (wavBlob.size > 100) {
-              fastSource = new File([wavBlob], 'separated_audio.wav', { type: 'audio/wav' });
+      // Hold auto-start until Hio-2 finishes the first 25-minute window (or full short video)
+      setHio2WaitingWindowStart(true);
+      setHio2PreparedUntilSec(0);
+      setHio2PrefetchLabel('');
+      setHio2ReadyLanguages(savedServerVideo?.dubLanguages || []);
+      hio2InFlightWindowRef.current = 0;
+      const multiLangRunId = ++hio2MultiLangRunRef.current;
+
+      const useInternalServerAudio = Boolean(savedServerVideo?.id && savedServerVideo.audioSeparated);
+      const totalDur = Math.max(2, duration);
+      const windowPlans = planHio2Windows(totalDur, HIO2_WINDOW_SEC);
+      const win0 = windowPlans[0];
+      const win0Duration = Math.max(1, win0.endSec - win0.startSec);
+      let decoded: Awaited<ReturnType<typeof decodeVideoAudio>> | null = null;
+
+      if (useInternalServerAudio && savedServerVideo) {
+        setWaveformPeaks(
+          Array.from({ length: 120 }, (_, i) =>
+            Number((0.2 + 0.5 * Math.abs(Math.sin(i * 0.25))).toFixed(2))
+          )
+        );
+        if (savedServerVideo.audioUrl) {
+          void fetch(savedServerVideo.audioUrl, { cache: 'no-store' })
+            .then(async (resp) => {
+              if (!resp.ok || runId !== runIdRef.current) return;
+              const wavBlob = await resp.blob();
+              if (wavBlob.size <= 100 || runId !== runIdRef.current) return;
+              const bgDecoded = await decodeVideoAudio(
+                new File([wavBlob], 'separated_audio.wav', { type: 'audio/wav' }),
+                totalDur
+              );
+              if (runId !== runIdRef.current) return;
+              if (bgDecoded.audioBuffer) {
+                originalBufferRef.current = bgDecoded.audioBuffer;
+                hio2ContextRef.current.audioBuffer = bgDecoded.audioBuffer;
+              }
+              if (bgDecoded.waveformPeaks.length > 0) setWaveformPeaks(bgDecoded.waveformPeaks);
+            })
+            .catch(() => undefined);
+        }
+      } else {
+        try {
+          decoded = await decodeVideoAudio(submission.file, totalDur);
+          if (!decoded.audioBuffer && activeMedia?.audioUrl) {
+            const wavResp = await fetch(activeMedia.audioUrl);
+            if (wavResp.ok) {
+              const wavBlob = await wavResp.blob();
+              const wavFile = new File([wavBlob], 'extracted.wav', { type: 'audio/wav' });
+              const extractedDecoded = await decodeVideoAudio(wavFile, totalDur);
+              if (extractedDecoded.audioBuffer) {
+                decoded = extractedDecoded;
+              }
             }
           }
-        }
-        decoded = await decodeVideoAudio(fastSource, duration);
-        if (!decoded.audioBuffer && activeMedia?.audioUrl) {
-          const wavResp = await fetch(activeMedia.audioUrl);
-          if (wavResp.ok) {
-            const wavBlob = await wavResp.blob();
-            const wavFile = new File([wavBlob], 'extracted.wav', { type: 'audio/wav' });
-            const extractedDecoded = await decodeVideoAudio(wavFile, duration);
-            if (extractedDecoded.audioBuffer) {
-              decoded = extractedDecoded;
-            }
+        } catch (decodeErr) {
+          if (runId === runIdRef.current) {
+            setErrorBanner(
+              decodeErr instanceof Error
+                ? decodeErr.message
+                : 'Could not read audio track from this video file.'
+            );
+            setIsProcessing(false);
+            setHio2WaitingWindowStart(false);
+            hio2InFlightWindowRef.current = null;
+            setProcessingLabel('');
           }
+          return;
         }
-      } catch (decodeErr) {
-        if (runId === runIdRef.current) {
-          setErrorBanner(
-            decodeErr instanceof Error
-              ? decodeErr.message
-              : 'Could not read audio track from this video file.'
-          );
-          setIsProcessing(false);
-          setProcessingLabel('');
-        }
-        return;
+        if (runId !== runIdRef.current) return;
+        originalBufferRef.current = decoded.audioBuffer;
+        setWaveformPeaks(decoded.waveformPeaks);
+        const resolvedProj: ProjectSummary = {
+          fileName: submission.file.name,
+          fileSizeBytes: submission.file.size,
+          mimeType: submission.file.type || 'video/mp4',
+          durationSec: decoded.durationSec,
+          isDemoSample: false,
+          sourceLanguage: 'Detecting…',
+        };
+        projectRef.current = resolvedProj;
+        setActiveProject(resolvedProj);
       }
-      if (runId !== runIdRef.current) return;
 
-      originalBufferRef.current = decoded.audioBuffer;
-      setWaveformPeaks(decoded.waveformPeaks);
+      const win0Chunks = planAudioChunks(win0Duration).map((c, idx) => ({
+        index: idx,
+        startSec: Number((win0.startSec + c.startSec).toFixed(2)),
+        endSec: Number(Math.min(win0.endSec, win0.startSec + c.endSec).toFixed(2)),
+        durationSec: c.durationSec,
+      }));
 
-      setActiveProject({
-        fileName: submission.file.name,
-        fileSizeBytes: submission.file.size,
-        mimeType: submission.file.type || 'video/mp4',
-        durationSec: decoded.durationSec,
-        isDemoSample: false,
-        sourceLanguage: 'Detecting…',
-      });
-
-      const initialChunks: ChunkProgress[] = decoded.chunks.map((c) => ({
+      const initialChunks: ChunkProgress[] = win0Chunks.map((c) => ({
         index: c.index,
         startSec: c.startSec,
         endSec: c.endSec,
@@ -1389,47 +1440,26 @@ export default function App() {
       let detectedSourceLang = savedServerVideo?.sourceLanguage || 'Auto-detected';
       let detectedSfx: SfxPresetId = 'none';
       const finalizedMap = new Map<string, DubSegment>();
-      let hasAutoStarted = false;
 
-      for (const chunk of decoded.chunks) {
-        if (runId !== runIdRef.current) return;
+      for (const chunk of win0Chunks) {
+        if (runId !== runIdRef.current) {
+          hio2InFlightWindowRef.current = null;
+          return;
+        }
         setChunks((prev) =>
           prev.map((c) => (c.index === chunk.index ? { ...c, status: 'analyzing' } : c))
         );
         setProcessingLabel(
-          `AI analyzing chunk ${chunk.index + 1}/${decoded.chunks.length} (${formatTimecode(
+          `${HIO2_ENGINE_NAME} · Dubbing Window 1 (${chunk.index + 1}/${win0Chunks.length} · ${formatTimecode(
             chunk.startSec
-          )}–${formatTimecode(chunk.endSec)})…`
+          )}–${formatTimecode(chunk.endSec)})`
         );
 
         try {
-          let mediaBase64 = '';
-          let mimeType = 'audio/wav';
-
-          if (decoded.audioBuffer) {
-            mediaBase64 = await sliceAudioBufferTo16kWavBase64(
-              decoded.audioBuffer,
-              chunk.startSec,
-              chunk.endSec
-            );
-            mimeType = 'audio/wav';
-          } else {
-            if (submission.file.size > 32 * 1024 * 1024) {
-              throw new Error(
-                'Browser could not decode this container audio and file exceeds 32 MB for direct upload.'
-              );
-            }
-            const buf = await submission.file.arrayBuffer();
-            mediaBase64 = arrayBufferToBase64(buf);
-            mimeType = submission.file.type || 'video/mp4';
-          }
-
-          const resp = await fetch('/api/dub/analyze-chunk', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              mediaBase64,
-              mimeType,
+          let data: any;
+          if (useInternalServerAudio && savedServerVideo) {
+            data = await analyzeServerVideoChunk({
+              videoId: savedServerVideo.id,
               targetLanguage: submission.targetLanguage.name,
               chunkIndex: chunk.index,
               chunkStartSec: chunk.startSec,
@@ -1438,13 +1468,56 @@ export default function App() {
                 id: s.id,
                 label: s.label,
                 profile: s.activeProfile,
+                voice: s.customVoice,
               })),
-            }),
-          });
+            });
+          } else {
+            let mediaBase64 = '';
+            let mimeType = 'audio/wav';
+            if (decoded?.audioBuffer) {
+              mediaBase64 = await sliceAudioBufferTo16kWavBase64(
+                decoded.audioBuffer,
+                chunk.startSec,
+                chunk.endSec
+              );
+              mimeType = 'audio/wav';
+            } else {
+              if (submission.file.size > 32 * 1024 * 1024) {
+                throw new Error(
+                  'Browser could not decode this container audio and file exceeds 32 MB for direct upload.'
+                );
+              }
+              const buf = await submission.file.arrayBuffer();
+              mediaBase64 = arrayBufferToBase64(buf);
+              mimeType = submission.file.type || 'video/mp4';
+            }
 
-          const data = await resp.json();
-          if (!resp.ok) throw new Error(data?.error || `Chunk ${chunk.index + 1} analysis failed.`);
-          if (runId !== runIdRef.current) return;
+            const resp = await fetch('/api/dub/analyze-chunk', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                mediaBase64,
+                mimeType,
+                targetLanguage: submission.targetLanguage.name,
+                chunkIndex: chunk.index,
+                chunkStartSec: chunk.startSec,
+                chunkDurationSec: chunk.durationSec,
+                knownSpeakers: knownSpeakers.map((s) => ({
+                  id: s.id,
+                  label: s.label,
+                  profile: s.activeProfile,
+                  voice: s.customVoice,
+                })),
+              }),
+            });
+
+            data = await resp.json();
+            if (!resp.ok) throw new Error(data?.error || `Chunk ${chunk.index + 1} analysis failed.`);
+          }
+          if (runId !== runIdRef.current) {
+            hio2InFlightWindowRef.current = null;
+            return;
+          }
 
           if (data.sourceLanguage) {
             detectedSourceLang = data.sourceLanguage;
@@ -1458,6 +1531,7 @@ export default function App() {
             knownSpeakers
           );
           const mergedMap = new Map(knownSpeakers.map((s) => [s.id, s]));
+          speakersRef.current = knownSpeakers;
           setSpeakers(knownSpeakers);
 
           const currentAnimalMode = mixRef.current.animalDubMode;
@@ -1472,7 +1546,6 @@ export default function App() {
             return entrySeg;
           });
 
-          // Automatically apply AI-selected background SFX preset (no manual picking needed!)
           if (chunk.index === 0) {
             const aiSfx = normalizeRecommendedSfx(data.recommendedSfxPreset);
             if (aiSfx !== 'none') {
@@ -1500,16 +1573,12 @@ export default function App() {
           const toSynth = chunkSegs.filter((s) => shouldSynthesizeSegment(s, currentAnimalMode));
           let chunkSynthErrors = 0;
           let lastChunkSynthError = '';
-          for (let i = 0; i < toSynth.length; i += 1) {
+          let chunkDoneCount = 0;
+
+          await runWithConcurrency(toSynth, HIO2_PARALLEL_SYNTH_WORKERS, async (seg) => {
             if (runId !== runIdRef.current) return;
-            const seg = toSynth[i];
             const spk = mergedMap.get(seg.speakerId) || knownSpeakers[0];
-            if (!spk) continue;
-            setProcessingLabel(
-              `Chunk ${chunk.index + 1}/${decoded.chunks.length} · Voicing ${spk.label} (${
-                i + 1
-              }/${toSynth.length})`
-            );
+            if (!spk) return;
             try {
               const voiced = await synthesizeOneSegment(
                 seg,
@@ -1519,27 +1588,22 @@ export default function App() {
                 currentSyncFit
               );
               if (runId !== runIdRef.current) return;
+              chunkDoneCount += 1;
+              setProcessingLabel(
+                `${HIO2_ENGINE_NAME} Core Agent · ${chunk.index + 1}/${win0Chunks.length} (${chunkDoneCount}/${toSynth.length} voices)`
+              );
               finalizedMap.set(voiced.id, voiced);
               setSegments((prev) => prev.map((p) => (p.id === voiced.id ? voiced : p)));
-
-              // Start live playback right away once first dubbed voice finishes!
-              if (!hasAutoStarted) {
-                hasAutoStarted = true;
-                void startPlayback(0);
-              }
             } catch (err) {
               chunkSynthErrors += 1;
               const msg = err instanceof Error ? err.message : 'Voice synthesis failed.';
               lastChunkSynthError = msg;
               const errored: DubSegment = { ...seg, status: 'error', errorMessage: msg };
               finalizedMap.set(errored.id, errored);
-              setSegments((prev) =>
-                prev.map((p) =>
-                  p.id === seg.id ? errored : p
-                )
-              );
+              setSegments((prev) => prev.map((p) => (p.id === seg.id ? errored : p)));
             }
-          }
+          });
+
           if (chunkSynthErrors > 0 && runId === runIdRef.current) {
             setErrorBanner(
               `Voice synthesis failed on ${chunkSynthErrors}/${toSynth.length} lines: ${lastChunkSynthError}`
@@ -1561,37 +1625,191 @@ export default function App() {
         }
       }
 
-      if (runId === runIdRef.current) {
-        setIsProcessing(false);
-        setProcessingLabel('');
+      if (runId !== runIdRef.current) {
+        hio2InFlightWindowRef.current = null;
+        return;
+      }
 
-        // Persist dubbed script & cached voices permanently on server so Watch & Reels restore instantly
-        if (savedServerVideo && finalizedMap.size > 0) {
-          const allFinalSegs = Array.from(finalizedMap.values()).sort(
-            (a, b) => a.startSec - b.startSec
-          );
-          const langCode = submission.targetLanguage.code;
-          const savedOk = await saveVideoDub(savedServerVideo.id, {
-            targetLanguageCode: langCode,
-            targetLanguageName: submission.targetLanguage.name,
+      hio2ContextRef.current = {
+        videoId: savedServerVideo?.id || null,
+        file: existingServerVideo ? null : submission.file,
+        audioBuffer: decoded?.audioBuffer || originalBufferRef.current || null,
+        sourceLang: detectedSourceLang,
+        sfxPreset: detectedSfx,
+        targetLang: submission.targetLanguage,
+        totalDurationSec: totalDur,
+      };
+      hio2InFlightWindowRef.current = null;
+      setHio2WaitingWindowStart(false);
+      setHio2PreparedUntilSec(win0.endSec);
+      setIsProcessing(false);
+      setProcessingLabel('');
+
+      const autoFixed = autoFixDubTimeline(Array.from(finalizedMap.values()), totalDur);
+      segmentsRef.current = autoFixed.segments;
+      setSegments(autoFixed.segments);
+
+      // Start playback ONLY AFTER first 25-minute window (or complete short clip) finishes dubbing!
+      void startPlayback(0);
+
+      if (savedServerVideo && autoFixed.segments.length > 0) {
+        const langCode = submission.targetLanguage.code;
+        const savedOk = await saveVideoDub(savedServerVideo.id, {
+          targetLanguageCode: langCode,
+          targetLanguageName: submission.targetLanguage.name,
+          sourceLanguage: detectedSourceLang,
+          recommendedSfxPreset: detectedSfx,
+          speakers: knownSpeakers,
+          segments: autoFixed.segments,
+        });
+        if (savedOk) {
+          setHio2ReadyLanguages((prev) => Array.from(new Set([...prev, langCode])));
+          void updateLibraryVideoMeta(savedServerVideo.id, {
             sourceLanguage: detectedSourceLang,
-            recommendedSfxPreset: detectedSfx,
-            speakers: knownSpeakers,
-            segments: allFinalSegs,
+            sfxPreset: detectedSfx,
+            targetLanguage: submission.targetLanguage.name,
+          }).then((updatedRec) => {
+            if (updatedRec) {
+              setServerVideos((prev) =>
+                prev.map((v) => (v.id === updatedRec.id ? updatedRec : v))
+              );
+            }
           });
-          if (savedOk) {
-            void updateLibraryVideoMeta(savedServerVideo.id, {
-              sourceLanguage: detectedSourceLang,
-              sfxPreset: detectedSfx,
-              targetLanguage: submission.targetLanguage.name,
-            }).then((updatedRec) => {
-              if (updatedRec) {
-                setServerVideos((prev) =>
-                  prev.map((v) => (v.id === updatedRec.id ? updatedRec : v))
+        }
+
+        // Hio-2 Multi-Language Background Agent: pre-dub every other language for instant zero-wait switching!
+        const remainingLangs = selectFastLanguageWave(langCode, TARGET_LANGUAGES);
+        const translatable = autoFixed.segments.filter(
+          (s) => s.kind !== 'sfx_ambience' && s.originalText.trim().length > 0
+        );
+        if (remainingLangs.length > 0 && translatable.length > 0) {
+          void (async () => {
+            try {
+              setHio2PrefetchLabel(
+                `${HIO2_ENGINE_NAME} pre-dubbing ${remainingLangs.length} languages…`
+              );
+              const multiBatches = await translateMultiLanguagesWithHio2({
+                targetLanguages: remainingLangs.map((l) => ({ code: l.code, name: l.name })),
+                segments: translatable.slice(0, 60).map((s) => ({
+                  id: s.id,
+                  kind: s.kind,
+                  emotion: s.emotion,
+                  durationSec: Number((s.endSec - s.startSec).toFixed(2)),
+                  originalText: s.originalText,
+                })),
+              });
+              const batchByCode = new Map(multiBatches.map((b) => [b.code, b.translations]));
+              const spkMap = new Map(knownSpeakers.map((s) => [s.id, s]));
+
+              for (const nextLang of remainingLangs) {
+                if (
+                  runId !== runIdRef.current ||
+                  multiLangRunId !== hio2MultiLangRunRef.current
+                ) {
+                  return;
+                }
+                const trList = batchByCode.get(nextLang.code) || [];
+                const trMap = new Map(trList.map((t) => [t.id, t.translatedText]));
+                if (trMap.size === 0) continue;
+
+                const seededLangSegs: DubSegment[] = autoFixed.segments.map((seg) => ({
+                  ...seg,
+                  translatedText: trMap.get(seg.id) || seg.translatedText,
+                  audioBase64: undefined,
+                  status: shouldSynthesizeSegment(seg, mixRef.current.animalDubMode)
+                    ? 'synthesizing'
+                    : 'preserved',
+                }));
+
+                const toVoice = seededLangSegs.filter((s) =>
+                  shouldSynthesizeSegment(s, mixRef.current.animalDubMode)
                 );
+                const voicedById = new Map<string, DubSegment>(
+                  seededLangSegs.map((s) => [s.id, s])
+                );
+
+                await runWithConcurrency(toVoice, 4, async (seg) => {
+                  if (
+                    runId !== runIdRef.current ||
+                    multiLangRunId !== hio2MultiLangRunRef.current
+                  ) {
+                    return;
+                  }
+                  const spk = spkMap.get(seg.speakerId) || knownSpeakers[0];
+                  if (!spk) return;
+                  try {
+                    const voice = spk.customVoice || VOICE_PRESETS[spk.activeProfile].geminiVoice;
+                    const ttsResp = await fetch('/api/dub/synthesize-segment', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({
+                        text: seg.translatedText.trim(),
+                        profile: spk.activeProfile,
+                        voice,
+                        bcp47: nextLang.bcp47,
+                        emotion: seg.emotion,
+                        energy: seg.energy,
+                        customStyle: spk.customStyle || '',
+                        kind: seg.kind,
+                        animalDubMode: mixRef.current.animalDubMode,
+                      }),
+                    });
+                    if (!ttsResp.ok) return;
+                    const ttsJson = await ttsResp.json();
+                    const durEst =
+                      typeof ttsJson.durationSec === 'number' && ttsJson.durationSec > 0
+                        ? ttsJson.durationSec
+                        : Math.max(0.5, seg.endSec - seg.startSec);
+                    voicedById.set(seg.id, {
+                      ...seg,
+                      audioBase64: ttsJson.audioBase64,
+                      audioCacheKey: ttsJson.audioCacheKey,
+                      audioMimeType: ttsJson.mimeType || 'audio/wav',
+                      synthesizedDurationSec: durEst,
+                      synthesizedProfile: spk.activeProfile,
+                      playbackRate: computePlaybackRate(
+                        durEst,
+                        Math.max(0.4, seg.endSec - seg.startSec),
+                        mixRef.current.syncRateFitting
+                      ),
+                      rmsGain: 1.0,
+                      status: 'ready',
+                    });
+                  } catch {
+                    // keep best-effort multi-lang sync
+                  }
+                });
+
+                if (
+                  runId !== runIdRef.current ||
+                  multiLangRunId !== hio2MultiLangRunRef.current
+                ) {
+                  return;
+                }
+                const fixedLangSegs = autoFixDubTimeline(
+                  Array.from(voicedById.values()),
+                  totalDur
+                ).segments;
+                const okSave = await saveVideoDub(savedServerVideo.id, {
+                  targetLanguageCode: nextLang.code,
+                  targetLanguageName: nextLang.name,
+                  sourceLanguage: detectedSourceLang,
+                  recommendedSfxPreset: detectedSfx,
+                  speakers: knownSpeakers,
+                  segments: fixedLangSegs,
+                });
+                if (okSave) {
+                  setHio2ReadyLanguages((prev) =>
+                    Array.from(new Set([...prev, nextLang.code]))
+                  );
+                }
               }
-            });
-          }
+            } finally {
+              if (multiLangRunId === hio2MultiLangRunRef.current) {
+                setHio2PrefetchLabel('');
+              }
+            }
+          })();
         }
       }
     },
@@ -1632,7 +1850,7 @@ export default function App() {
     }
   }, [aspectMode, handleUploadSubmit, selectedLanguage]);
 
-  // One-tap or auto-triggered AI Auto-Dub for a saved server video
+  // Automatic or manual fast internal-audio Auto-Dub for a saved server video
   const handleAutoDubActiveServerVideo = useCallback(
     async (targetVideo?: ServerVideoRecord, targetLangOverride?: TargetLanguage) => {
       const rec = targetVideo || activeServerRef.current;
@@ -1640,8 +1858,25 @@ export default function App() {
       const targetLang = targetLangOverride || selectedLanguage;
       setErrorBanner(null);
       setIsProcessing(true);
-      setProcessingLabel(`Starting AI Auto-Dub in ${targetLang.name}…`);
+      setProcessingLabel(`Starting fast Auto-Dub in ${targetLang.name}…`);
       try {
+        if (rec.audioSeparated) {
+          const placeholderAudio = new File(['onshort-internal'], `${rec.title}.wav`, {
+            type: 'audio/wav',
+          });
+          await handleUploadSubmit(
+            {
+              file: placeholderAudio,
+              title: rec.title,
+              targetLanguage: targetLang,
+              detectedAspect: rec.aspectRatio,
+            },
+            null,
+            undefined,
+            rec
+          );
+          return;
+        }
         const audioUrl = rec.audioUrl || `/api/library/${encodeURIComponent(rec.id)}/audio`;
         const wavResp = await fetch(audioUrl, { cache: 'no-store' });
         if (!wavResp.ok) {
@@ -1667,6 +1902,8 @@ export default function App() {
         setErrorBanner(
           err instanceof Error ? err.message : 'Could not run Auto-Dub on this saved video.'
         );
+        setHio2WaitingWindowStart(false);
+        hio2InFlightWindowRef.current = null;
         setIsProcessing(false);
         setProcessingLabel('');
       }
@@ -1696,19 +1933,21 @@ export default function App() {
       setUniversalSession(null);
       setConvertingInWatch(false);
       setActiveTitle(vid.title);
-      setActivePosterUrl(vid.posterUrl || CATALOG_ITEMS[0].posterUrl);
+      setActivePosterUrl(vid.posterUrl || '');
       setActiveCategory(vid.category);
       setAspectMode(preferVertical ? '9:16' : vid.aspectRatio);
       setSfxPreset((normalizeRecommendedSfx(vid.sfxPreset) as SfxPresetId) || 'none');
       setVideoObjectUrl(null);
-      setActiveProject({
+      const nextProj: ProjectSummary = {
         fileName: vid.fileName,
         fileSizeBytes: vid.sizeBytes,
         mimeType: 'application/x-onshort-frames',
         durationSec: Math.max(2, vid.durationSec || 20),
         isDemoSample: false,
         sourceLanguage: vid.sourceLanguage || 'Auto-detected',
-      });
+      };
+      projectRef.current = nextProj;
+      setActiveProject(nextProj);
       setSpeakers([]);
       setSegments([]);
       setChunks([]);
@@ -1721,7 +1960,20 @@ export default function App() {
       setRoute('watch');
       if (runId !== runIdRef.current) return;
 
-      // Load original audio waveform buffer for clean Original / Dub / Both ducking
+      const totalDur = Math.max(2, vid.durationSec || 20);
+      hio2ContextRef.current = {
+        videoId: vid.id,
+        file: null,
+        audioBuffer: null,
+        sourceLang: vid.sourceLanguage || 'Auto-detected',
+        sfxPreset: (normalizeRecommendedSfx(vid.sfxPreset) as SfxPresetId) || 'none',
+        targetLang: selectedLanguage,
+        totalDurationSec: totalDur,
+      };
+      setHio2ReadyLanguages(vid.dubLanguages || []);
+      hio2InFlightWindowRef.current = null;
+
+      // Load original audio waveform buffer in background for clean Original / Dub ducking
       if (vid.audioSeparated) {
         void fetch(vid.audioUrl || `/api/library/${encodeURIComponent(vid.id)}/audio`, {
           cache: 'no-store',
@@ -1735,20 +1987,32 @@ export default function App() {
               vid.durationSec
             );
             if (runId !== runIdRef.current) return;
-            if (decoded.audioBuffer) originalBufferRef.current = decoded.audioBuffer;
+            if (decoded.audioBuffer) {
+              originalBufferRef.current = decoded.audioBuffer;
+              hio2ContextRef.current.audioBuffer = decoded.audioBuffer;
+            }
             if (decoded.waveformPeaks.length > 0) setWaveformPeaks(decoded.waveformPeaks);
           })
           .catch(() => undefined);
       }
 
-      // Restore saved dubbing instantaneously OR auto-trigger AI Auto-Dub right away
+      // Restore saved dubbing instantaneously OR wait cleanly for Hio-2 Window 0 before starting playback!
       const savedDub = await fetchSavedDub(vid.id, selectedLanguage.code);
       if (runId !== runIdRef.current) return;
-      if (savedDub && (await hydrateDubBundle(runId, savedDub, vid.durationSec || 20))) {
+      if (savedDub && (await hydrateDubBundle(runId, savedDub, totalDur))) {
+        setHio2WaitingWindowStart(false);
+        const firstWinEnd = Math.min(totalDur, HIO2_WINDOW_SEC);
+        const maxSegEnd = savedDub.segments.reduce((m, s) => Math.max(m, s.endSec), 0);
+        setHio2PreparedUntilSec(maxSegEnd > HIO2_WINDOW_SEC ? totalDur : firstWinEnd);
+        void startPlayback(0);
         return;
       }
       if (vid.audioSeparated) {
+        setHio2WaitingWindowStart(true);
         void handleAutoDubActiveServerVideo(vid, selectedLanguage);
+      } else {
+        setHio2WaitingWindowStart(false);
+        void startPlayback(0);
       }
     },
     [
@@ -1756,18 +2020,183 @@ export default function App() {
       handleAutoDubActiveServerVideo,
       hydrateDubBundle,
       selectedLanguage,
+      startPlayback,
       stopAllAudioSources,
     ]
   );
+
+  // Hio-2 Core Agent: Process any 25-minute rolling window (e.g., triggered at minute 23!)
+  const processHio2NextWindow = useCallback(
+    async (win: Hio2WindowPlan) => {
+      const ctxInfo = hio2ContextRef.current;
+      const srv = activeServerRef.current;
+      if (!ctxInfo.videoId && !ctxInfo.audioBuffer) return;
+      if (hio2InFlightWindowRef.current === win.windowIndex) return;
+      hio2InFlightWindowRef.current = win.windowIndex;
+      const runId = runIdRef.current;
+      const winDur = Math.max(1, win.endSec - win.startSec);
+      const winChunks = planAudioChunks(winDur).map((c, idx) => ({
+        index: idx + win.windowIndex * 100,
+        startSec: Number((win.startSec + c.startSec).toFixed(2)),
+        endSec: Number(Math.min(win.endSec, win.startSec + c.endSec).toFixed(2)),
+        durationSec: c.durationSec,
+      }));
+
+      setHio2PrefetchLabel(
+        `${HIO2_ENGINE_NAME} preparing next 25m window (${formatTimecode(win.startSec)}–${formatTimecode(
+          win.endSec
+        )})…`
+      );
+
+      let knownSpeakers = [...speakersRef.current];
+      const windowNewSegs: DubSegment[] = [];
+
+      try {
+        for (const chunk of winChunks) {
+          if (runId !== runIdRef.current) return;
+          let data: any;
+          if (ctxInfo.videoId) {
+            data = await analyzeServerVideoChunk({
+              videoId: ctxInfo.videoId,
+              targetLanguage: ctxInfo.targetLang.name,
+              chunkIndex: chunk.index,
+              chunkStartSec: chunk.startSec,
+              chunkDurationSec: chunk.durationSec,
+              knownSpeakers: knownSpeakers.map((s) => ({
+                id: s.id,
+                label: s.label,
+                profile: s.activeProfile,
+                voice: s.customVoice,
+              })),
+            });
+          } else if (ctxInfo.audioBuffer) {
+            const mediaBase64 = await sliceAudioBufferTo16kWavBase64(
+              ctxInfo.audioBuffer,
+              chunk.startSec,
+              chunk.endSec
+            );
+            const resp = await fetch('/api/dub/analyze-chunk', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                mediaBase64,
+                mimeType: 'audio/wav',
+                targetLanguage: ctxInfo.targetLang.name,
+                chunkIndex: chunk.index,
+                chunkStartSec: chunk.startSec,
+                chunkDurationSec: chunk.durationSec,
+                knownSpeakers: knownSpeakers.map((s) => ({
+                  id: s.id,
+                  label: s.label,
+                  profile: s.activeProfile,
+                  voice: s.customVoice,
+                })),
+              }),
+            });
+            data = await resp.json();
+            if (!resp.ok) throw new Error(data?.error || 'Window chunk analysis failed.');
+          } else {
+            break;
+          }
+          if (runId !== runIdRef.current) return;
+
+          knownSpeakers = assignDistinctCharacterVoices(
+            Array.isArray(data.speakers) ? data.speakers : [],
+            knownSpeakers
+          );
+          speakersRef.current = knownSpeakers;
+          setSpeakers(knownSpeakers);
+          const spkMap = new Map(knownSpeakers.map((s) => [s.id, s]));
+
+          const rawSegs: DubSegment[] = (data.segments || []).map((s: DubSegment) => ({
+            ...s,
+            status: shouldSynthesizeSegment(s, mixRef.current.animalDubMode)
+              ? 'synthesizing'
+              : 'preserved',
+          }));
+
+          const toSynth = rawSegs.filter((s) =>
+            shouldSynthesizeSegment(s, mixRef.current.animalDubMode)
+          );
+          const voicedById = new Map<string, DubSegment>(rawSegs.map((s) => [s.id, s]));
+
+          await runWithConcurrency(toSynth, HIO2_PARALLEL_SYNTH_WORKERS, async (seg) => {
+            if (runId !== runIdRef.current) return;
+            const spk = spkMap.get(seg.speakerId) || knownSpeakers[0];
+            if (!spk) return;
+            try {
+              const voiced = await synthesizeOneSegment(
+                seg,
+                spk,
+                ctxInfo.targetLang,
+                mixRef.current.animalDubMode,
+                mixRef.current.syncRateFitting
+              );
+              voicedById.set(voiced.id, voiced);
+            } catch {
+              // keep best-effort line
+            }
+          });
+          windowNewSegs.push(...Array.from(voicedById.values()));
+        }
+
+        if (runId === runIdRef.current && windowNewSegs.length > 0) {
+          const merged = mergeHio2Segments(segmentsRef.current, windowNewSegs);
+          const fixed = autoFixDubTimeline(merged, ctxInfo.totalDurationSec).segments;
+          segmentsRef.current = fixed;
+          setSegments(fixed);
+          setHio2PreparedUntilSec(win.endSec);
+
+          if (srv) {
+            void saveVideoDub(srv.id, {
+              targetLanguageCode: ctxInfo.targetLang.code,
+              targetLanguageName: ctxInfo.targetLang.name,
+              sourceLanguage: ctxInfo.sourceLang,
+              recommendedSfxPreset: ctxInfo.sfxPreset,
+              speakers: knownSpeakers,
+              segments: fixed,
+            });
+          }
+        } else if (runId === runIdRef.current) {
+          setHio2PreparedUntilSec(win.endSec);
+        }
+      } finally {
+        hio2InFlightWindowRef.current = null;
+        if (runId === runIdRef.current) {
+          setHio2PrefetchLabel('');
+        }
+      }
+    },
+    [synthesizeOneSegment]
+  );
+
+  processHio2WindowRef.current = processHio2NextWindow;
+
+  // Hio-2 23-Minute Lookahead Trigger: starts next 25m window automatically at 23:00 of active window
+  useEffect(() => {
+    if (!activeProject || hio2WaitingWindowStart || !isPlaying) return;
+    const nextWin = shouldPrefetchNextHio2Window({
+      playheadSec: currentTimeSec,
+      preparedUntilSec: hio2PreparedUntilSec,
+      totalDurationSec: activeProject.durationSec,
+      inFlightWindowIndex: hio2InFlightWindowRef.current,
+    });
+    if (nextWin) {
+      void processHio2NextWindow(nextWin);
+    }
+  }, [
+    activeProject,
+    currentTimeSec,
+    hio2PreparedUntilSec,
+    hio2WaitingWindowStart,
+    isPlaying,
+    processHio2NextWindow,
+  ]);
 
   const handleWatchCard = useCallback(
     (card: UnifiedVideoCard, preferVertical: boolean) => {
       if (card.serverRef) {
         void openServerVideo(card.serverRef, preferVertical);
-        return;
-      }
-      if (card.catalogRef) {
-        void openCatalogItem(card.catalogRef, preferVertical);
         return;
       }
       if (card.firebaseRef) {
@@ -1817,7 +2246,7 @@ export default function App() {
         setRoute('watch');
       }
     },
-    [openCatalogItem, openServerVideo, stopAllAudioSources]
+    [openServerVideo, stopAllAudioSources]
   );
 
   // Fallback codec conversion directly inside the Watch player if native <video> fails
@@ -1851,28 +2280,62 @@ export default function App() {
     }
   }, [activeLocalFile, convertingInWatch]);
 
-  // Support ?sample=1, ?view=reels, or ?view=player URL params
+  // Support ?view=reels or ?view=player URL params
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     if (params.get('view') === 'reels') {
       setRoute('reels');
     } else if (params.get('view') === 'player') {
       setRoute('player');
-    } else if (params.get('sample') === '1') {
-      void openCatalogItem(CATALOG_ITEMS[0], true);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const persistCurrentBundle = useCallback(
+    (nextSpeakers: Speaker[], nextSegments: DubSegment[], langOverride?: TargetLanguage) => {
+      const srv = activeServerRef.current;
+      const proj = projectRef.current;
+      const targetLang = langOverride || selectedLanguage;
+      if (!srv || nextSegments.length === 0) return;
+      void saveVideoDub(srv.id, {
+        targetLanguageCode: targetLang.code,
+        targetLanguageName: targetLang.name,
+        sourceLanguage: proj?.sourceLanguage || srv.sourceLanguage || 'Auto-detected',
+        recommendedSfxPreset: sfxPreset,
+        speakers: nextSpeakers,
+        segments: nextSegments,
+      });
+    },
+    [selectedLanguage, sfxPreset]
+  );
 
+  const handleAutoFixDub = useCallback(() => {
+    const currentSegs = segmentsRef.current;
+    if (currentSegs.length === 0) return;
+    const duration = projectRef.current?.durationSec || 60;
+    const { segments: fixedSegs, fixedCount } = autoFixDubTimeline(currentSegs, duration);
+    setSegments(fixedSegs);
+    segmentsRef.current = fixedSegs;
+    persistCurrentBundle(speakersRef.current, fixedSegs);
+    if (isPlaying) {
+      void startPlayback(currentTimeRef.current);
+    }
+    setSaveNotice(
+      fixedCount > 0
+        ? `Auto-Fixed ${fixedCount} timing & voice sync adjustments.`
+        : 'All dub cues are already cleanly synced with zero overlaps.'
+    );
+    window.setTimeout(() => setSaveNotice(null), 3200);
+  }, [isPlaying, persistCurrentBundle, startPlayback]);
 
   const handleResynthesizeSpeaker = useCallback(
-    async (speakerId: string) => {
-      const spk = speakersRef.current.find((s) => s.id === speakerId);
+    async (speakerId: string, speakerOverride?: Speaker) => {
+      const spk = speakerOverride || speakersRef.current.find((s) => s.id === speakerId);
       if (!spk) return;
       const targets = segmentsRef.current.filter(
         (s) =>
           s.speakerId === speakerId &&
+          !s.customRecorded &&
           s.kind !== 'sfx_ambience' &&
           s.translatedText.trim().length > 0 &&
           shouldSynthesizeSegment(s, mixRef.current.animalDubMode)
@@ -1888,7 +2351,8 @@ export default function App() {
         )
       );
 
-      for (const seg of targets) {
+      let updatedList = [...segmentsRef.current];
+      await runWithConcurrency(targets, 4, async (seg) => {
         try {
           const voiced = await synthesizeOneSegment(
             seg,
@@ -1897,14 +2361,22 @@ export default function App() {
             mixRef.current.animalDubMode,
             mixRef.current.syncRateFitting
           );
+          updatedList = updatedList.map((p) => (p.id === voiced.id ? voiced : p));
           setSegments((prev) => prev.map((p) => (p.id === voiced.id ? voiced : p)));
         } catch (err) {
           const msg = err instanceof Error ? err.message : 'Re-synthesis failed.';
+          updatedList = updatedList.map((p) =>
+            p.id === seg.id ? { ...p, status: 'error', errorMessage: msg } : p
+          );
           setSegments((prev) =>
             prev.map((p) => (p.id === seg.id ? { ...p, status: 'error', errorMessage: msg } : p))
           );
         }
-      }
+      });
+
+      const autoFixed = autoFixDubTimeline(updatedList, projectRef.current?.durationSec || 60);
+      setSegments(autoFixed.segments);
+      persistCurrentBundle(speakersRef.current, autoFixed.segments);
 
       setBusySpeakerIds((prev) => {
         const next = new Set(prev);
@@ -1912,7 +2384,20 @@ export default function App() {
         return next;
       });
     },
-    [selectedLanguage, synthesizeOneSegment]
+    [persistCurrentBundle, selectedLanguage, synthesizeOneSegment]
+  );
+
+  const handleLockSpeakerVoice = useCallback(
+    (speakerId: string, voice: string) => {
+      const nextSpeakers = lockSpeakerVoice(speakersRef.current, speakerId, voice);
+      speakersRef.current = nextSpeakers;
+      setSpeakers(nextSpeakers);
+      const updatedSpeaker = nextSpeakers.find((s) => s.id === speakerId);
+      setSaveNotice(`Locked ${updatedSpeaker?.label || 'character'} to ${voice}.`);
+      window.setTimeout(() => setSaveNotice(null), 2600);
+      void handleResynthesizeSpeaker(speakerId, updatedSpeaker);
+    },
+    [handleResynthesizeSpeaker]
   );
 
   const handleResynthesizeSegment = useCallback(
@@ -1922,21 +2407,29 @@ export default function App() {
       const spk = speakersRef.current.find((s) => s.id === seg.speakerId);
       if (!spk) return;
 
-      setSegments((prev) =>
-        prev.map((p) =>
-          p.id === segmentId ? { ...p, status: 'synthesizing', errorMessage: undefined } : p
-        )
-      );
+      const cleanSeg: DubSegment = {
+        ...seg,
+        customRecorded: false,
+        recordedBy: undefined,
+        status: 'synthesizing',
+        errorMessage: undefined,
+      };
+      setSegments((prev) => prev.map((p) => (p.id === segmentId ? cleanSeg : p)));
 
       try {
         const voiced = await synthesizeOneSegment(
-          seg,
+          cleanSeg,
           spk,
           selectedLanguage,
           mixRef.current.animalDubMode,
           mixRef.current.syncRateFitting
         );
-        setSegments((prev) => prev.map((p) => (p.id === voiced.id ? voiced : p)));
+        const nextSegs = autoFixDubTimeline(
+          segmentsRef.current.map((p) => (p.id === voiced.id ? voiced : p)),
+          projectRef.current?.durationSec || 60
+        ).segments;
+        setSegments(nextSegs);
+        persistCurrentBundle(speakersRef.current, nextSegs);
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Synthesis failed.';
         setErrorBanner(msg);
@@ -1947,7 +2440,52 @@ export default function App() {
         );
       }
     },
-    [selectedLanguage, synthesizeOneSegment]
+    [persistCurrentBundle, selectedLanguage, synthesizeOneSegment]
+  );
+
+  const handleRecordPartVoice = useCallback(
+    async (segmentId: string, audioBlob: Blob) => {
+      const ctx = getAudioContext();
+      if (ctx.state === 'suspended') {
+        await ctx.resume().catch(() => undefined);
+      }
+      const { audioBuffer, audioBase64, rms } = await decodeBlobToWavPayload(
+        ctx,
+        audioBlob
+      );
+      const durationSec = audioBuffer.duration;
+      dubBuffersRef.current.set(segmentId, audioBuffer);
+
+      const authorLabel = user?.displayName?.split(' ')[0] || 'My Voice';
+      const rmsGain = rms > 0.008 ? Number(Math.max(0.55, Math.min(1.85, 0.14 / rms)).toFixed(3)) : 1.0;
+
+      const updatedRaw = segmentsRef.current.map((seg) =>
+        seg.id === segmentId
+          ? {
+              ...seg,
+              audioBase64,
+              audioMimeType: 'audio/wav',
+              synthesizedDurationSec: durationSec,
+              rmsGain,
+              customRecorded: true,
+              recordedBy: authorLabel,
+              status: 'ready' as const,
+              errorMessage: undefined,
+            }
+          : seg
+      );
+      const { segments: autoFixedSegs } = autoFixDubTimeline(
+        updatedRaw,
+        projectRef.current?.durationSec || 60
+      );
+      segmentsRef.current = autoFixedSegs;
+      setSegments(autoFixedSegs);
+      persistCurrentBundle(speakersRef.current, autoFixedSegs);
+      setSaveNotice(`Saved your custom voice dub for part (${durationSec.toFixed(1)}s).`);
+      window.setTimeout(() => setSaveNotice(null), 2800);
+      void handlePreviewSegment(segmentId);
+    },
+    [getAudioContext, handlePreviewSegment, persistCurrentBundle, user]
   );
 
   const handleLanguageChangeInWatch = useCallback(
@@ -1964,19 +2502,11 @@ export default function App() {
         const cached = await fetchSavedDub(srv.id, lang.code);
         if (runId !== runIdRef.current) return;
         if (cached && (await hydrateDubBundle(runId, cached, activeProject.durationSec))) {
+          void startPlayback(0);
           return;
         }
         if (segmentsRef.current.length === 0) {
           await handleAutoDubActiveServerVideo(srv, lang);
-          return;
-        }
-      }
-
-      const matchedCat = CATALOG_ITEMS.find((c) => `${c.id}.mp4` === activeProject.fileName);
-      if (matchedCat) {
-        const catCached = await fetchCatalogDubCache(matchedCat.id, lang.code);
-        if (runId !== runIdRef.current) return;
-        if (catCached && (await hydrateDubBundle(runId, catCached, activeProject.durationSec))) {
           return;
         }
       }
@@ -2004,15 +2534,6 @@ export default function App() {
           speakers: speakersRef.current,
           segments: finalSegs,
         });
-      } else if (matchedCat && finalSegs.some((s) => s.status === 'ready')) {
-        void saveCatalogDubCache(matchedCat.id, lang.code, {
-          targetLanguageCode: lang.code,
-          targetLanguageName: lang.name,
-          sourceLanguage: matchedCat.sourceLanguage,
-          recommendedSfxPreset: matchedCat.sfxPreset,
-          speakers: speakersRef.current,
-          segments: finalSegs,
-        });
       }
     },
     [
@@ -2020,6 +2541,7 @@ export default function App() {
       handleAutoDubActiveServerVideo,
       hydrateDubBundle,
       sfxPreset,
+      startPlayback,
       stopAllAudioSources,
       translateAndSynthesizeAll,
     ]
@@ -2045,18 +2567,29 @@ export default function App() {
 
   const handleToggleServerVisibility = useCallback((vid: ServerVideoRecord) => {
     const nextVis = vid.visibility === 'private' ? 'public' : 'private';
-    void updateLibraryVideoMeta(vid.id, { visibility: nextVis }).then((updated) => {
+    void updateLibraryVideoMeta(vid.id, { visibility: nextVis }).then(async (updated) => {
       if (!updated) return;
       if (activeServerRef.current?.id === updated.id) {
         activeServerRef.current = updated;
       }
       setServerVideos((prev) => prev.map((v) => (v.id === updated.id ? updated : v)));
+      if (user) {
+        try {
+          await updateVideoTargetSettings(vid.id, { visibility: nextVis });
+          const rows = await listPublicVideos();
+          setPublicUploads(rows);
+        } catch {
+          // ignore
+        }
+      }
       setSaveNotice(
-        nextVis === 'public' ? 'Video published to Onshort feed.' : 'Video set to Private.'
+        nextVis === 'public'
+          ? 'Video published to Onshort feed for all users.'
+          : 'Video set to Private.'
       );
-      window.setTimeout(() => setSaveNotice(null), 2600);
+      window.setTimeout(() => setSaveNotice(null), 3000);
     });
-  }, []);
+  }, [user]);
 
   const showMiniPlayer = Boolean(activeProject && route !== 'watch' && route !== 'reels');
 
@@ -2222,7 +2755,6 @@ export default function App() {
           activeFilter={homeFilter}
           onFilterChange={setHomeFilter}
           searchQuery={searchQuery}
-          catalogItems={CATALOG_ITEMS}
           serverVideos={serverVideos}
           publicUploads={publicUploads}
           myUploads={myUploads}
@@ -2241,7 +2773,7 @@ export default function App() {
         <LibraryView
           serverVideos={serverVideos}
           bookmarkedCards={bookmarkedCards}
-          fallbackPoster={CATALOG_ITEMS[2]?.posterUrl || CATALOG_ITEMS[0]?.posterUrl}
+          fallbackPoster=""
           onWatchServerVideo={(vid, pref) => void openServerVideo(vid, pref)}
           onToggleServerVisibility={handleToggleServerVisibility}
           onDeleteServerVideo={(id) => {
@@ -2276,6 +2808,7 @@ export default function App() {
           onToggleLike={(item) => void handleToggleLike(item)}
           onToggleBookmark={(item) => void handleToggleBookmark(item)}
           onOpenFullDub={(item) => handleWatchCard(item, true)}
+          onOpenUpload={() => setShowUploadModal(true)}
           onExitReels={() => setRoute('home')}
         />
       )}
@@ -2320,6 +2853,17 @@ export default function App() {
             </div>
 
             <div className="flex shrink-0 items-center gap-1.5">
+              {segments.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleAutoFixDub}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/25 bg-black px-2.5 text-xs font-semibold text-white hover:bg-white hover:text-black"
+                >
+                  <Wand2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span className="hidden sm:inline">Auto-Fix Dub</span>
+                </button>
+              )}
+
               {activeServerRecord && (
                 <button
                   type="button"
@@ -2362,19 +2906,29 @@ export default function App() {
             </div>
           </div>
 
-          {/* Live AI Status / Error (below player chrome, never overlapping the video!) */}
-          {isProcessing && (
+          {/* Hio-2 Engine Status / Error (below player chrome, clean & zero speaker details while working!) */}
+          {(isProcessing || hio2WaitingWindowStart || hio2PrefetchLabel) && (
             <div
               role="status"
-              className="mb-2.5 flex items-center justify-between rounded-xl border border-white/15 bg-[#0B0B0B] px-3.5 py-2 text-xs text-white"
+              className="mb-2.5 flex items-center justify-between gap-3 rounded-xl border border-white/15 bg-[#0B0B0B] px-3.5 py-2 text-xs text-white"
             >
               <span className="flex min-w-0 items-center gap-2 truncate">
                 <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
-                <span className="truncate">{processingLabel || 'Live AI dubbing in progress…'}</span>
+                <span className="shrink-0 rounded bg-white px-1.5 py-0.5 text-[10px] font-bold text-black">
+                  {HIO2_ENGINE_NAME}
+                </span>
+                <span className="truncate">
+                  {hio2PrefetchLabel ||
+                    processingLabel ||
+                    'Preparing first 25m dub window before playback starts…'}
+                </span>
               </span>
-              <span className="ml-2 shrink-0 font-mono tabular-nums text-white/65">
-                {readyCueCount} ready
-              </span>
+              <div className="ml-2 flex shrink-0 items-center gap-2 font-mono text-[11px] tabular-nums text-white/70">
+                {hio2ReadyLanguages.length > 0 && (
+                  <span>{hio2ReadyLanguages.length} langs</span>
+                )}
+                <span>{readyCueCount} ready</span>
+              </div>
             </div>
           )}
 
@@ -2522,19 +3076,44 @@ export default function App() {
                 </div>
               )}
 
-              {/* Subtle center Play button ONLY when paused (completely hidden while running!) */}
+              {/* Clean waiting/play indicator when paused (zero speaker labels shown!) */}
               {!isPlaying && !convertingInWatch && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    wakePlayerHud();
-                    handleTogglePlay();
-                  }}
-                  aria-label="Play video"
-                  className="absolute z-20 flex h-14 w-14 items-center justify-center rounded-full bg-black/65 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-black/80"
-                >
-                  <Play className="h-6 w-6 translate-x-0.5 fill-current" aria-hidden="true" />
-                </button>
+                hio2WaitingWindowStart ? (
+                  <div className="absolute z-20 flex max-w-[85%] flex-col items-center gap-2 rounded-2xl border border-white/20 bg-black/80 px-4 py-3 text-center backdrop-blur-md">
+                    <div className="flex items-center gap-2">
+                      <Loader2 className="h-4 w-4 animate-spin text-white" aria-hidden="true" />
+                      <span className="rounded bg-white px-1.5 py-0.5 text-[10px] font-bold text-black">
+                        {HIO2_ENGINE_NAME}
+                      </span>
+                    </div>
+                    <p className="text-xs font-semibold text-white">
+                      Dubbing first 25m window… video starts automatically
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setHio2WaitingWindowStart(false);
+                        wakePlayerHud();
+                        void startPlayback(0);
+                      }}
+                      className="rounded-lg border border-white/25 bg-black px-2.5 py-1 text-[11px] font-medium text-white/85 hover:bg-white hover:text-black"
+                    >
+                      Play now
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      wakePlayerHud();
+                      handleTogglePlay();
+                    }}
+                    aria-label="Play video"
+                    className="absolute z-20 flex h-14 w-14 items-center justify-center rounded-full bg-black/65 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-black/80"
+                  >
+                    <Play className="h-6 w-6 translate-x-0.5 fill-current" aria-hidden="true" />
+                  </button>
+                )
               )}
 
               {/* Clean Captions ONLY (NO extra speaker/status text over the video!) */}
@@ -2612,34 +3191,46 @@ export default function App() {
             </div>
           </div>
 
-          {/* Lower App Tabs: Live Transcript · Voices · Real-Time SFX · Audio Mix & Timeline */}
+          {/* Lower App Tabs: Hide Speakers & Voices while Hio-2 dubbing is actively working */}
           <div className="mt-5">
             <div className="mb-3 flex flex-wrap items-center gap-2 border-b border-white/15 pb-3">
-              {(
-                [
-                  { id: 'script', label: 'Live AI Script & Dub' },
-                  { id: 'voices', label: `Speakers & Voices (${speakers.length})` },
-                  { id: 'sfx', label: 'Sound Effects (SFX)' },
-                  { id: 'mix', label: 'Audio Mix & Timeline' },
-                ] as const
-              ).map((tab) => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => setWatchTab(tab.id)}
-                  className={`inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg border px-4 text-xs font-semibold transition-colors ${
-                    watchTab === tab.id
-                      ? 'border-white bg-white text-black'
-                      : 'border-white/20 bg-black text-white hover:border-white/55'
-                  }`}
-                >
-                  {tab.id === 'sfx' && <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />}
-                  {tab.label}
-                </button>
-              ))}
+              {(isProcessing || hio2WaitingWindowStart
+                ? ([
+                    { id: 'script', label: 'Live AI Script & Dub' },
+                    { id: 'sfx', label: 'Sound Effects (SFX)' },
+                    { id: 'mix', label: 'Audio Mix & Timeline' },
+                  ] as const)
+                : ([
+                    { id: 'script', label: 'Live AI Script & Dub' },
+                    { id: 'voices', label: `Speakers & Voices (${speakers.length})` },
+                    { id: 'sfx', label: 'Sound Effects (SFX)' },
+                    { id: 'mix', label: 'Audio Mix & Timeline' },
+                  ] as const)
+              ).map((tab) => {
+                const effectiveTab =
+                  (isProcessing || hio2WaitingWindowStart) && watchTab === 'voices'
+                    ? 'script'
+                    : watchTab;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setWatchTab(tab.id)}
+                    className={`inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg border px-4 text-xs font-semibold transition-colors ${
+                      effectiveTab === tab.id
+                        ? 'border-white bg-white text-black'
+                        : 'border-white/20 bg-black text-white hover:border-white/55'
+                    }`}
+                  >
+                    {tab.id === 'sfx' && <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />}
+                    {tab.label}
+                  </button>
+                );
+              })}
             </div>
 
-            {watchTab === 'script' && (
+            {(watchTab === 'script' ||
+              ((isProcessing || hio2WaitingWindowStart) && watchTab === 'voices')) && (
               <div className="overflow-hidden rounded-xl border border-white/15">
                 <ScriptInspector
                   segments={segments}
@@ -2657,15 +3248,20 @@ export default function App() {
                   }
                   onResynthesizeSegment={(id) => void handleResynthesizeSegment(id)}
                   onPreviewSegment={handlePreviewSegment}
+                  onAutoFixDub={handleAutoFixDub}
+                  onRecordPartVoice={handleRecordPartVoice}
+                  onRevertPartToAi={(id) => void handleResynthesizeSegment(id)}
+                  hideSpeakers={isProcessing || hio2WaitingWindowStart}
                 />
               </div>
             )}
 
-            {watchTab === 'voices' && (
+            {watchTab === 'voices' && !(isProcessing || hio2WaitingWindowStart) && (
               <div className="overflow-hidden rounded-xl border border-white/15">
                 <SpeakerCastBar
                   speakers={speakers}
                   onResynthesizeSpeaker={(id) => void handleResynthesizeSpeaker(id)}
+                  onLockSpeakerVoice={handleLockSpeakerVoice}
                   busySpeakerIds={busySpeakerIds}
                 />
               </div>

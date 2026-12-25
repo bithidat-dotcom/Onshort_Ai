@@ -320,40 +320,60 @@ export function ProtectedVideoCanvas({
       if (audio && session.hasAudio) {
         if (
           controlledTimeRef.current !== undefined &&
-          Math.abs(audio.currentTime - controlledTimeRef.current) > 0.35
+          Math.abs(audio.currentTime - controlledTimeRef.current) > 0.6
         ) {
           audio.currentTime = Math.max(0, Math.min(session.durationSec, controlledTimeRef.current));
         }
-        audio.play().catch(() => undefined);
+        if (audio.paused) {
+          audio.play().catch(() => undefined);
+        }
       }
       if (vid && useMse && mseReady) {
         if (
           controlledTimeRef.current !== undefined &&
-          Math.abs(vid.currentTime - controlledTimeRef.current) > 0.35
+          Math.abs(vid.currentTime - controlledTimeRef.current) > 0.6
         ) {
-          vid.currentTime = Math.max(0, Math.min(session.durationSec, controlledTimeRef.current));
+          try {
+            vid.currentTime = Math.max(0, Math.min(session.durationSec, controlledTimeRef.current));
+          } catch {
+            // wait until buffered
+          }
         }
-        vid.play().catch(() => undefined);
+        if (vid.paused) {
+          vid.play().catch(() => undefined);
+        }
       }
     } else {
-      if (audio) audio.pause();
-      if (vid) vid.pause();
+      if (audio && !audio.paused) audio.pause();
+      if (vid && !vid.paused) vid.pause();
     }
   }, [isPlaying, session, useMse, mseReady]);
 
-  // Respond to controlled seeks (Watch mode)
+  // Respond to controlled seeks (Watch mode) without stalling active MSE playback
   useEffect(() => {
     if (!session || currentTimeSec === undefined) return;
     const audio = audioRef.current;
     const vid = mseVideoRef.current;
-    if (audio && session.hasAudio && Math.abs(audio.currentTime - currentTimeSec) > 0.35) {
-      audio.currentTime = Math.max(0, Math.min(session.durationSec, currentTimeSec));
+    const driftThreshold = isPlayingRef.current ? 0.85 : 0.25;
+
+    if (audio && session.hasAudio) {
+      if (Math.abs(audio.currentTime - currentTimeSec) > driftThreshold) {
+        audio.currentTime = Math.max(0, Math.min(session.durationSec, currentTimeSec));
+      }
+      if (isPlayingRef.current && audio.paused) {
+        audio.play().catch(() => undefined);
+      }
     }
-    if (vid && useMse && Math.abs(vid.currentTime - currentTimeSec) > 0.35) {
-      try {
-        vid.currentTime = Math.max(0, Math.min(session.durationSec, currentTimeSec));
-      } catch {
-        // ignore unbuffered seek until next segment appends
+    if (vid && useMse) {
+      if (Math.abs(vid.currentTime - currentTimeSec) > driftThreshold) {
+        try {
+          vid.currentTime = Math.max(0, Math.min(session.durationSec, currentTimeSec));
+        } catch {
+          // ignore unbuffered seek until next segment appends
+        }
+      }
+      if (isPlayingRef.current && mseReady && vid.paused) {
+        vid.play().catch(() => undefined);
       }
     }
     internalTimeRef.current = currentTimeSec;
@@ -366,7 +386,7 @@ export function ProtectedVideoCanvas({
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentTimeSec, session, useMse]);
+  }, [currentTimeSec, session, useMse, mseReady]);
 
   // Main animation / frame-render & Reels time update loop
   useEffect(() => {
@@ -487,6 +507,11 @@ export function ProtectedVideoCanvas({
           controlsList="nodownload noplaybackrate"
           draggable={false}
           onContextMenu={(e) => e.preventDefault()}
+          onCanPlay={(e) => {
+            if (isPlayingRef.current && e.currentTarget.paused) {
+              e.currentTarget.play().catch(() => undefined);
+            }
+          }}
           className={`h-full w-full ${fit === 'cover' ? 'object-cover' : 'object-contain'}`}
         />
       ) : (

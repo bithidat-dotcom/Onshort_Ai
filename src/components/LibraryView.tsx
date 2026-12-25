@@ -96,13 +96,17 @@ export function LibraryView({
                         alt={vid.title}
                         className="h-full w-full object-cover"
                       />
-                    ) : (
+                    ) : fallbackPoster ? (
                       <img
                         src={fallbackPoster}
                         alt={vid.title}
                         referrerPolicy="no-referrer"
                         className="h-full w-full object-cover opacity-50"
                       />
+                    ) : (
+                      <div className="flex h-full w-full items-center justify-center bg-[#141414]">
+                        <Play className="h-7 w-7 text-white/30" aria-hidden="true" />
+                      </div>
                     )}
                     <div
                       aria-hidden="true"
@@ -202,7 +206,7 @@ export function LibraryView({
 
         {bookmarkedCards.length === 0 ? (
           <p className="rounded-2xl border border-white/10 bg-[#080808] px-5 py-6 text-center text-xs text-white/55">
-            Tap the bookmark icon on any Movie, K-Drama, or Short to keep it in My List.
+            Tap the bookmark icon on any Short or Video to keep it in My List.
           </p>
         ) : (
           <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 md:grid-cols-4">
@@ -216,12 +220,18 @@ export function LibraryView({
                   onClick={() => onWatchCard(card, card.aspectRatio === '9:16')}
                   className="relative aspect-[3/4] w-full overflow-hidden bg-[#111111] text-left"
                 >
-                  <img
-                    src={card.posterUrl}
-                    alt={card.title}
-                    referrerPolicy="no-referrer"
-                    className="h-full w-full object-cover"
-                  />
+                  {card.posterUrl ? (
+                    <img
+                      src={card.posterUrl}
+                      alt={card.title}
+                      referrerPolicy="no-referrer"
+                      className="h-full w-full object-cover"
+                    />
+                  ) : (
+                    <div className="flex h-full w-full items-center justify-center bg-[#141414]">
+                      <Play className="h-7 w-7 text-white/30" aria-hidden="true" />
+                    </div>
+                  )}
                   <div
                     aria-hidden="true"
                     className="absolute inset-0 bg-gradient-to-t from-black/90 via-transparent to-transparent"

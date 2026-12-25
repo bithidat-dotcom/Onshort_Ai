@@ -336,6 +336,7 @@ function toPublicRecord(entry: StoredEntry): ServerVideoRecord {
   } = entry;
   return {
     ...rest,
+    likesCount: Math.max(0, Number(entry.likesCount) || 0),
     protectedMode: true,
     segmentCount,
     videoCodec: entry.videoCodec || 'video/mp4; codecs="avc1.42E01E"',
@@ -628,6 +629,7 @@ export async function handleLibraryUpload(req: Request, res: Response): Promise<
       segmentCount,
       videoCodec: 'video/mp4; codecs="avc1.42E01E"',
       audioSeparated,
+      likesCount: 0,
       createdAt: Date.now(),
       ext,
       hasAudio: Boolean(playAudioFileName || dubAudioFileName),
@@ -705,6 +707,25 @@ export function updateLibraryMeta(req: Request, res: Response, id: string): void
   const all = readIndex().map((e) => (e.id === id ? updated : e));
   writeIndex(all);
   res.json({ video: toPublicRecord(updated) });
+}
+
+export function toggleLibraryLike(req: Request, res: Response, id: string): void {
+  const entry = findEntry(id);
+  if (!entry) {
+    res.status(404).json({ error: 'Video not found.' });
+    return;
+  }
+  const liked = Boolean(req.body?.liked);
+  const prevCount = Math.max(0, Number(entry.likesCount) || 0);
+  const nextCount = liked ? prevCount + 1 : Math.max(0, prevCount - 1);
+  const updated: StoredEntry = {
+    ...entry,
+    likesCount: nextCount,
+  };
+  writePerVideoMeta(updated);
+  const all = readIndex().map((e) => (e.id === id ? updated : e));
+  writeIndex(all);
+  res.json({ likesCount: nextCount, video: toPublicRecord(updated) });
 }
 
 export function createPlaybackSession(_req: Request, res: Response, id: string): void {
@@ -965,6 +986,80 @@ export async function serveLibraryAudio(req: Request, res: Response, id: string)
     res.status(500).json({
       error: err instanceof Error ? err.message : 'Failed to read audio sector.',
     });
+  } finally {
+    try {
+      if (fs.existsSync(slicePath)) fs.unlinkSync(slicePath);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export async function sliceLibraryAudioChunkBase64(
+  id: string,
+  startSec: number,
+  durationSec: number
+): Promise<{ audioBase64: string; totalDurationSec: number }> {
+  const entry = findEntry(id);
+  if (!entry) {
+    throw new Error('Saved video not found.');
+  }
+  const dubPath = entry.dubAudioFileName
+    ? path.join(LIBRARY_ROOT, entry.id, entry.dubAudioFileName)
+    : '';
+  const playPath = entry.playAudioFileName
+    ? path.join(LIBRARY_ROOT, entry.id, entry.playAudioFileName)
+    : '';
+  const sourceAudioPath =
+    dubPath && fs.existsSync(dubPath)
+      ? dubPath
+      : playPath && fs.existsSync(playPath)
+      ? playPath
+      : '';
+
+  if (!sourceAudioPath) {
+    throw new Error('This video does not contain a readable separated audio track.');
+  }
+
+  const safeStart = Math.max(0, Number(startSec) || 0);
+  const safeDur = Math.min(120, Math.max(0.5, Number(durationSec) || 18));
+  const slicePath = path.join(
+    LIBRARY_ROOT,
+    entry.id,
+    `_internal_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.wav`
+  );
+  try {
+    const code = await runFfmpeg(
+      [
+        '-y',
+        '-ss',
+        String(safeStart),
+        '-t',
+        String(safeDur),
+        '-i',
+        sourceAudioPath,
+        '-vn',
+        '-ac',
+        '1',
+        '-ar',
+        '16000',
+        '-f',
+        'wav',
+        slicePath,
+      ],
+      20_000
+    );
+    if (code !== 0 || !fs.existsSync(slicePath)) {
+      throw new Error('Failed to read internal separated audio track.');
+    }
+    const wav = fs.readFileSync(slicePath);
+    if (wav.length <= 44) {
+      throw new Error('Separated audio track is empty.');
+    }
+    return {
+      audioBase64: wav.toString('base64'),
+      totalDurationSec: entry.durationSec || safeDur,
+    };
   } finally {
     try {
       if (fs.existsSync(slicePath)) fs.unlinkSync(slicePath);

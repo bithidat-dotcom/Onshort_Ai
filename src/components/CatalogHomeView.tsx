@@ -1,4 +1,4 @@
-import { Play, Smartphone, Bookmark, BookmarkCheck, Plus, HardDrive } from 'lucide-react';
+import { Play, Smartphone, Bookmark, BookmarkCheck, Plus, HardDrive, Upload } from 'lucide-react';
 import type { CatalogItem } from '../utils/catalogData';
 import type { SavedVideoRecord } from '../services/firebaseService';
 import type { ServerVideoRecord } from '../utils/libraryFormat';
@@ -14,6 +14,7 @@ export interface UnifiedVideoCard {
   posterUrl: string;
   aspectRatio: '16:9' | '9:16';
   sfxPreset: string;
+  likesCount: number;
   isFirebase: boolean;
   isServer?: boolean;
   catalogRef?: CatalogItem;
@@ -21,13 +22,12 @@ export interface UnifiedVideoCard {
   serverRef?: ServerVideoRecord;
 }
 
-export type HomeFilterTab = 'all' | 'kdrama' | 'movie' | 'short' | 'saved';
+export type HomeFilterTab = 'all' | 'short' | 'upload' | 'saved';
 
 interface CatalogHomeViewProps {
   activeFilter: HomeFilterTab;
   onFilterChange: (filter: HomeFilterTab) => void;
   searchQuery: string;
-  catalogItems: CatalogItem[];
   serverVideos: ServerVideoRecord[];
   publicUploads: SavedVideoRecord[];
   myUploads: SavedVideoRecord[];
@@ -38,55 +38,41 @@ interface CatalogHomeViewProps {
   onOpenReels: (startId?: string) => void;
 }
 
-function toUnifiedFromCatalog(item: CatalogItem): UnifiedVideoCard {
-  return {
-    id: item.id,
-    title: item.title,
-    synopsis: item.synopsis,
-    category: item.category,
-    metaLine: `${item.year} · ${item.rating}`,
-    sourceLanguage: item.sourceLanguage,
-    posterUrl: item.posterUrl,
-    aspectRatio: item.aspectRatio,
-    sfxPreset: item.sfxPreset,
-    isFirebase: false,
-    catalogRef: item,
-  };
-}
-
-function toUnifiedFromServer(vid: ServerVideoRecord, fallbackPoster: string): UnifiedVideoCard {
+function toUnifiedFromServer(vid: ServerVideoRecord): UnifiedVideoCard {
   const isPublic = vid.visibility !== 'private';
   const dubTag =
     vid.dubLanguages && vid.dubLanguages.length > 0
       ? `Dubbed (${vid.dubLanguages.join(', ').toUpperCase()})`
-      : `${vid.targetLanguage} dub`;
+      : `Auto-Dub (${vid.targetLanguage})`;
   return {
     id: `srv-${vid.id}`,
     title: vid.title,
-    synopsis: vid.description || `${formatBytes(vid.sizeBytes)} · Saved on Onshort server`,
+    synopsis: vid.description || `${formatBytes(vid.sizeBytes)} · Protected Stream`,
     category: vid.category,
     metaLine: `${formatShortDuration(vid.durationSec)} · ${dubTag} · ${isPublic ? 'Published' : 'Private'}`,
     sourceLanguage: vid.sourceLanguage,
-    posterUrl: vid.posterUrl || fallbackPoster,
+    posterUrl: vid.posterUrl || '',
     aspectRatio: vid.aspectRatio,
     sfxPreset: vid.sfxPreset || 'none',
+    likesCount: Math.max(0, Number(vid.likesCount) || 0),
     isFirebase: false,
     isServer: true,
     serverRef: vid,
   };
 }
 
-function toUnifiedFromFirebase(rec: SavedVideoRecord, fallbackPoster: string): UnifiedVideoCard {
+function toUnifiedFromFirebase(rec: SavedVideoRecord): UnifiedVideoCard {
   return {
     id: rec.id,
     title: rec.title,
     synopsis: rec.description || `Uploaded by ${rec.ownerName}`,
     category: rec.category,
-    metaLine: `${rec.ownerName} · ${rec.visibility === 'public' ? 'Public' : 'Private'}`,
+    metaLine: `${rec.ownerName} · ${rec.visibility === 'public' ? 'Published' : 'Private'}`,
     sourceLanguage: rec.sourceLanguage,
-    posterUrl: rec.posterUrl || fallbackPoster,
+    posterUrl: rec.posterUrl || '',
     aspectRatio: rec.aspectRatio,
     sfxPreset: rec.sfxPreset || 'none',
+    likesCount: 0,
     isFirebase: true,
     firebaseRef: rec,
   };
@@ -126,12 +112,17 @@ function PosterRow({
                 onClick={() => onWatchItem(item, item.aspectRatio === '9:16')}
                 className="relative aspect-[3/4] w-full overflow-hidden bg-[#121212] text-left"
               >
-                <img
-                  src={item.posterUrl}
-                  alt={item.title}
-                  referrerPolicy="no-referrer"
-                  className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
-                />
+                {item.posterUrl ? (
+                  <img
+                    src={item.posterUrl}
+                    alt={item.title}
+                    className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                  />
+                ) : (
+                  <div className="flex h-full w-full items-center justify-center bg-[#141414]">
+                    <Play className="h-8 w-8 text-white/35" aria-hidden="true" />
+                  </div>
+                )}
                 <div
                   aria-hidden="true"
                   className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/20 to-transparent"
@@ -144,17 +135,7 @@ function PosterRow({
                 )}
                 <div className="absolute inset-x-3 bottom-3 space-y-0.5">
                   <p className="line-clamp-1 text-[11px] font-medium text-white/75">
-                    {item.isServer
-                      ? item.metaLine
-                      : `${
-                          item.category === 'kdrama'
-                            ? 'K-Drama'
-                            : item.category === 'movie'
-                            ? 'Movie'
-                            : item.category === 'short'
-                            ? 'Short'
-                            : 'Upload'
-                        } · ${item.sourceLanguage}`}
+                    {item.metaLine}
                   </p>
                   <h3 className="line-clamp-1 text-sm font-semibold text-white">{item.title}</h3>
                 </div>
@@ -191,9 +172,8 @@ function PosterRow({
 
 const FILTER_TABS: Array<{ id: HomeFilterTab; label: string }> = [
   { id: 'all', label: 'All' },
-  { id: 'kdrama', label: 'K-Dramas' },
-  { id: 'movie', label: 'Movies' },
   { id: 'short', label: 'Shorts' },
+  { id: 'upload', label: 'Videos' },
   { id: 'saved', label: 'Saved' },
 ];
 
@@ -201,7 +181,6 @@ export function CatalogHomeView({
   activeFilter,
   onFilterChange,
   searchQuery,
-  catalogItems,
   serverVideos,
   publicUploads,
   myUploads,
@@ -211,50 +190,50 @@ export function CatalogHomeView({
   onOpenUpload,
   onOpenReels,
 }: CatalogHomeViewProps) {
-  const fallbackPoster = catalogItems[2]?.posterUrl || catalogItems[0]?.posterUrl || '';
   const visibleServerVideos =
     activeFilter === 'saved'
       ? serverVideos
       : serverVideos.filter((v) => v.visibility !== 'private');
-  const serverUnified = visibleServerVideos.map((v) => toUnifiedFromServer(v, fallbackPoster));
+
+  const serverUnified = visibleServerVideos.map(toUnifiedFromServer);
   const allUnified: UnifiedVideoCard[] = [
     ...serverUnified,
-    ...catalogItems.map(toUnifiedFromCatalog),
-    ...publicUploads.map((rec) => toUnifiedFromFirebase(rec, fallbackPoster)),
+    ...publicUploads.map(toUnifiedFromFirebase),
   ];
 
   const seenIds = new Set(allUnified.map((i) => i.id));
   for (const mine of myUploads) {
     if (!seenIds.has(mine.id)) {
-      allUnified.push(toUnifiedFromFirebase(mine, fallbackPoster));
+      allUnified.push(toUnifiedFromFirebase(mine));
       seenIds.add(mine.id);
     }
   }
 
   const trimmed = searchQuery.trim().toLowerCase();
   const filtered = allUnified.filter((item) => {
-    if (activeFilter === 'kdrama' && item.category !== 'kdrama') return false;
-    if (activeFilter === 'movie' && item.category !== 'movie') return false;
-    if (activeFilter === 'short' && item.category !== 'short') return false;
-    if (activeFilter === 'saved' && !item.isServer && !item.isFirebase) return false;
+    if (activeFilter === 'short' && item.aspectRatio !== '9:16' && item.category !== 'short') {
+      return false;
+    }
+    if (activeFilter === 'upload' && item.aspectRatio === '9:16') {
+      return false;
+    }
+    if (activeFilter === 'saved' && !bookmarks.has(item.id) && !item.isServer && !item.isFirebase) {
+      return false;
+    }
     if (!trimmed) return true;
     const hay = `${item.title} ${item.synopsis} ${item.sourceLanguage} ${item.category} ${
-      item.catalogRef?.tags.join(' ') || ''
-    } ${item.firebaseRef?.tags || ''} ${item.serverRef?.tags || ''}`.toLowerCase();
+      item.firebaseRef?.tags || ''
+    } ${item.serverRef?.tags || ''}`.toLowerCase();
     return hay.includes(trimmed);
   });
 
-  const spotlight =
-    filtered.find((i) => i.catalogRef) || filtered[0] || allUnified.find((i) => i.catalogRef);
-  const kdramas = filtered.filter((i) => i.category === 'kdrama' && !i.isServer);
-  const movies = filtered.filter((i) => i.category === 'movie' && !i.isServer);
-  const shorts = filtered.filter((i) => i.category === 'short' && !i.isServer);
-  const savedOnServer = filtered.filter((i) => i.isServer);
-  const cloudUploads = filtered.filter((i) => i.isFirebase);
+  const spotlight = filtered[0] || allUnified[0];
+  const verticalShorts = filtered.filter((i) => i.aspectRatio === '9:16');
+  const widescreenVideos = filtered.filter((i) => i.aspectRatio === '16:9');
 
   return (
     <main className="mx-auto w-full max-w-[1280px] space-y-6 bg-black px-4 pb-36 pt-3 sm:space-y-8 sm:px-6 sm:pt-4">
-      {/* Native App Category Tabs */}
+      {/* Category Tabs */}
       <div
         role="tablist"
         aria-label="Browse categories"
@@ -282,26 +261,24 @@ export function CatalogHomeView({
         })}
       </div>
 
-      {/* Hero Spotlight (compact & balanced on both mobile and desktop) */}
+      {/* Featured Uploaded Video Spotlight (Zero fake demos!) */}
       {!trimmed && activeFilter === 'all' && spotlight && (
-        <section className="relative min-h-[280px] overflow-hidden rounded-3xl border border-white/15 bg-[#0A0A0A] sm:min-h-[380px]">
-          <img
-            src={spotlight.posterUrl}
-            alt={spotlight.title}
-            referrerPolicy="no-referrer"
-            className="absolute inset-0 h-full w-full object-cover object-center opacity-75"
-          />
+        <section className="relative min-h-[260px] overflow-hidden rounded-3xl border border-white/15 bg-[#0A0A0A] sm:min-h-[340px]">
+          {spotlight.posterUrl && (
+            <img
+              src={spotlight.posterUrl}
+              alt={spotlight.title}
+              className="absolute inset-0 h-full w-full object-cover object-center opacity-70"
+            />
+          )}
           <div
             aria-hidden="true"
-            className="absolute inset-0 bg-gradient-to-t from-black via-black/55 to-transparent sm:bg-gradient-to-r sm:from-black sm:via-black/75 sm:to-black/15"
+            className="absolute inset-0 bg-gradient-to-t from-black via-black/60 to-transparent sm:bg-gradient-to-r sm:from-black sm:via-black/75 sm:to-black/20"
           />
 
-          <div className="relative z-10 flex min-h-[280px] max-w-xl flex-col justify-end p-5 sm:min-h-[380px] sm:p-9">
-            <p className="text-xs font-medium text-white/75">
-              {spotlight.category === 'kdrama' ? 'Korean Drama' : 'Featured Movie'} ·{' '}
-              {spotlight.sourceLanguage}
-            </p>
-            <h1 className="mt-1.5 text-balance text-3xl font-bold tracking-tight text-white sm:text-5xl">
+          <div className="relative z-10 flex min-h-[260px] max-w-xl flex-col justify-end p-5 sm:min-h-[340px] sm:p-9">
+            <p className="text-xs font-medium text-white/75">{spotlight.metaLine}</p>
+            <h1 className="mt-1.5 text-balance text-2xl font-bold tracking-tight text-white sm:text-4xl">
               {spotlight.title}
             </h1>
             <p className="mt-2 line-clamp-2 text-xs leading-relaxed text-white/80 sm:text-sm">
@@ -311,11 +288,11 @@ export function CatalogHomeView({
             <div className="mt-4 flex flex-wrap items-center gap-2.5 sm:mt-5">
               <button
                 type="button"
-                onClick={() => onWatchItem(spotlight, false)}
+                onClick={() => onWatchItem(spotlight, spotlight.aspectRatio === '9:16')}
                 className="inline-flex h-10 items-center gap-2 whitespace-nowrap rounded-xl bg-white px-5 text-xs font-semibold text-black hover:bg-white/90 sm:h-11 sm:text-sm"
               >
                 <Play className="h-4 w-4 fill-current" aria-hidden="true" />
-                Watch &amp; Dub
+                Watch &amp; Auto-Dub
               </button>
               <button
                 type="button"
@@ -356,7 +333,7 @@ export function CatalogHomeView({
             </div>
           ) : (
             <PosterRow
-              title="Matching Titles"
+              title="Matching Videos"
               items={filtered}
               bookmarks={bookmarks}
               onWatchItem={onWatchItem}
@@ -366,67 +343,44 @@ export function CatalogHomeView({
         </section>
       )}
 
-      {/* Saved filter empty state */}
-      {!trimmed && activeFilter === 'saved' && savedOnServer.length === 0 && cloudUploads.length === 0 && (
-        <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-white/20 bg-[#080808] px-6 py-14 text-center">
-          <HardDrive className="mb-2.5 h-7 w-7 text-white/40" aria-hidden="true" />
-          <p className="text-sm font-semibold text-white">No saved uploads yet</p>
-          <p className="mt-1 max-w-xs text-xs text-white/60">
-            Videos you upload are saved on the app server so they always appear here.
+      {/* Empty State when no uploaded videos exist */}
+      {!trimmed && filtered.length === 0 && (
+        <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-white/20 bg-[#080808] px-6 py-16 text-center">
+          <Upload className="mb-3 h-8 w-8 text-white/45" aria-hidden="true" />
+          <p className="text-base font-semibold text-white">
+            {activeFilter === 'saved' ? 'No saved videos yet' : 'No published videos yet'}
+          </p>
+          <p className="mt-1.5 max-w-sm text-xs leading-relaxed text-white/60">
+            Upload any video to save it safely in the protected vault with automatic multi-character voice dubbing and part-by-part mic recording.
           </p>
           <button
             type="button"
             onClick={onOpenUpload}
-            className="mt-4 inline-flex h-10 items-center gap-2 rounded-xl bg-white px-4 text-xs font-semibold text-black hover:bg-white/90"
+            className="mt-5 inline-flex h-11 items-center gap-2 rounded-xl bg-white px-5 text-sm font-semibold text-black hover:bg-white/90"
           >
-            <Plus className="h-4 w-4" aria-hidden="true" />
+            <Plus className="h-4 w-4 stroke-[2.5]" aria-hidden="true" />
             Upload Video
           </button>
         </div>
       )}
 
-      {/* Browse Rows */}
-      {!trimmed && (
+      {/* Real Uploaded Feeds Only */}
+      {!trimmed && filtered.length > 0 && (
         <>
-          {savedOnServer.length > 0 && (
-            <PosterRow
-              title="Your Uploaded Videos"
-              items={savedOnServer}
-              bookmarks={bookmarks}
-              onWatchItem={onWatchItem}
-              onToggleBookmark={onToggleBookmark}
-            />
-          )}
           <PosterRow
-            title="Korean Dramas"
-            items={kdramas}
+            title="Uploaded Shorts & Reels"
+            items={verticalShorts}
             bookmarks={bookmarks}
             onWatchItem={onWatchItem}
             onToggleBookmark={onToggleBookmark}
           />
           <PosterRow
-            title="Movies"
-            items={movies}
+            title="Uploaded Widescreen Videos"
+            items={widescreenVideos}
             bookmarks={bookmarks}
             onWatchItem={onWatchItem}
             onToggleBookmark={onToggleBookmark}
           />
-          <PosterRow
-            title="9:16 Vertical Shorts"
-            items={shorts}
-            bookmarks={bookmarks}
-            onWatchItem={onWatchItem}
-            onToggleBookmark={onToggleBookmark}
-          />
-          {cloudUploads.length > 0 && (
-            <PosterRow
-              title="Cloud Uploads"
-              items={cloudUploads}
-              bookmarks={bookmarks}
-              onWatchItem={onWatchItem}
-              onToggleBookmark={onToggleBookmark}
-            />
-          )}
         </>
       )}
     </main>

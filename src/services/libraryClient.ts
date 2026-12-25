@@ -213,6 +213,69 @@ export function uploadVideoToLibrary(
   });
 }
 
+export async function toggleServerVideoLike(
+  videoId: string,
+  liked: boolean
+): Promise<number | null> {
+  const resp = await fetch(`/api/library/${encodeURIComponent(videoId)}/like`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ liked }),
+  });
+  if (!resp.ok) return null;
+  const data = await resp.json();
+  return typeof data?.likesCount === 'number' ? data.likesCount : null;
+}
+
+export async function analyzeServerVideoChunk(params: {
+  videoId: string;
+  targetLanguage: string;
+  chunkIndex: number;
+  chunkStartSec: number;
+  chunkDurationSec: number;
+  knownSpeakers: Array<{ id: string; label: string; profile: string; voice?: string }>;
+}) {
+  const resp = await fetch(
+    `/api/library/${encodeURIComponent(params.videoId)}/analyze-internal`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        targetLanguage: params.targetLanguage,
+        chunkIndex: params.chunkIndex,
+        chunkStartSec: params.chunkStartSec,
+        chunkDurationSec: params.chunkDurationSec,
+        knownSpeakers: params.knownSpeakers,
+      }),
+    }
+  );
+  const data = await resp.json();
+  if (!resp.ok) {
+    throw new Error(data?.error || `Chunk ${params.chunkIndex + 1} analysis failed.`);
+  }
+  return data;
+}
+
+export async function translateMultiLanguagesWithHio2(params: {
+  targetLanguages: Array<{ code: string; name: string }>;
+  segments: Array<{
+    id: string;
+    kind: string;
+    emotion: string;
+    durationSec: number;
+    originalText: string;
+  }>;
+}): Promise<Array<{ code: string; translations: Array<{ id: string; translatedText: string }> }>> {
+  const resp = await fetch('/api/hio2/translate-multi', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  if (!resp.ok) return [];
+  const data = await resp.json();
+  return Array.isArray(data?.byLanguage) ? data.byLanguage : [];
+}
+
 export async function deleteLibraryVideoById(id: string): Promise<boolean> {
   const resp = await fetch(`/api/library/${encodeURIComponent(id)}`, { method: 'DELETE' });
   if (!resp.ok) return false;

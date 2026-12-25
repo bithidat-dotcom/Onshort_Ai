@@ -24,6 +24,7 @@ export interface ServerVideoRecord {
   videoCodec?: string;
   audioSeparated: boolean;
   dubLanguages?: string[];
+  likesCount?: number;
   sessionUrl: string;
   posterUrl: string | null;
   audioUrl: string;

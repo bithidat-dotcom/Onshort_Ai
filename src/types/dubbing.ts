@@ -34,6 +34,7 @@ export interface Speaker {
   activeProfile: VoiceProfile;
   customVoice?: string;
   customStyle?: string;
+  voiceLocked?: boolean;
   confidence: number;
   segmentCount: number;
   color: string;
@@ -59,6 +60,8 @@ export interface DubSegment {
   synthesizedProfile?: VoiceProfile;
   playbackRate?: number;
   rmsGain?: number;
+  customRecorded?: boolean;
+  recordedBy?: string;
   status: 'pending' | 'synthesizing' | 'ready' | 'preserved' | 'error';
   errorMessage?: string;
 }
